@@ -1,0 +1,30 @@
+{
+  "bindings": [
+    {
+      "event": "delivery.before_handoff",
+      "tool": "mcp__project__record_handoff",
+      "verificationTool": "mcp__project__verify_handoff"
+    },
+    {
+      "event": "review.check_test_assertion",
+      "tool": "mcp__project__collect_test_evidence"
+    },
+    {
+      "event": "navigation.choose_next_file",
+      "tool": "mcp__project__collect_search_candidates"
+    },
+    {
+      "event": "context.before_compact_output",
+      "tool": "mcp__project__prepare_retention",
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "dispatch.select_read_tool",
+      "tool": "mcp__project__collect_read_tools"
+    },
+    {
+      "event": "code.check_concrete_behavior",
+      "tool": "mcp__project__collect_behavior_evidence"
+    }
+  ]
+}

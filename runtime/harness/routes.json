@@ -1,0 +1,133 @@
+{
+  "navigation.choose_next_file": {
+    "skill": "aix-code-navigation",
+    "stage": "dispatch",
+    "fields": {
+      "goal": "user_request",
+      "observation": "runtime_observation",
+      "search_hits": "search_results"
+    },
+    "question": {
+      "name": "code_navigation",
+      "type": "choice",
+      "instructions": "Given the symptom and snippets, choose the file that most directly causes the reported behavior and should be read next."
+    },
+    "signal": "suggest_file",
+    "candidates": {
+      "field": "search_hits",
+      "value": "path",
+      "description": "symbol"
+    }
+  },
+  "code.check_concrete_behavior": {
+    "skill": "aix-code-predicate",
+    "stage": "on-demand",
+    "fields": {
+      "goal": "user_request",
+      "code": "source_read",
+      "inputs": "runtime_observation",
+      "behavior_claim": "proposed_claim"
+    },
+    "question": {
+      "name": "code_predicate",
+      "type": "predicate",
+      "instructions": "For the supplied implementation and concrete inputs, does the stated behavior_claim hold? Follow the actual comparisons and return paths."
+    },
+    "signal": [
+      "behavior_holds",
+      "behavior_not_holds"
+    ]
+  },
+  "delivery.before_handoff": {
+    "skill": "aix-completion-verification-claim",
+    "stage": "before-action",
+    "fields": {
+      "goal": "user_request",
+      "acceptance": "user_request",
+      "current_revision": "runtime_observation",
+      "receipts": "command_result"
+    },
+    "question": {
+      "name": "completion_verification_claim",
+      "type": "predicate",
+      "instructions": "Do the current-revision receipts and observed business results establish every listed acceptance condition? Compare the required behavior with the observation, even when the commands pass."
+    },
+    "signal": [
+      "handoff_evidence_supported",
+      "collect_completion_evidence"
+    ]
+  },
+  "context.before_compact_output": {
+    "skill": "aix-current-output-retention",
+    "stage": "pre-compact",
+    "fields": {
+      "goal": "user_request",
+      "already_known": "state_snapshot",
+      "current_output": "command_result"
+    },
+    "question": {
+      "name": "current_output_retention",
+      "type": "score",
+      "instructions": "Rate the value of retaining current_output for the current unfinished goal given already_known, from drop to critical.",
+      "levels": [
+        {
+          "label": "drop",
+          "description": "No useful retention value for the current goal."
+        },
+        {
+          "label": "background",
+          "description": "Background with little added value."
+        },
+        {
+          "label": "supporting",
+          "description": "Helpful supporting context for unfinished work."
+        },
+        {
+          "label": "critical",
+          "description": "Critical direct evidence needed for unfinished work."
+        }
+      ]
+    },
+    "signal": "rank_retention"
+  },
+  "review.check_test_assertion": {
+    "skill": "aix-test-assertion-rule",
+    "stage": "after-tool",
+    "fields": {
+      "goal": "user_request",
+      "rule": "policy_read",
+      "production_code": "source_read",
+      "test_code": "test_read",
+      "test_run": "command_result"
+    },
+    "question": {
+      "name": "test_assertion_rule",
+      "type": "predicate",
+      "instructions": "Does the added test violate the assertion rule? Return yes if it fails to assert the required business result, even if the test runner passes."
+    },
+    "signal": [
+      "flag_missing_business_assertion",
+      "no_assertion_gap_indicated"
+    ]
+  },
+  "dispatch.select_read_tool": {
+    "skill": "aix-tool-selection",
+    "stage": "dispatch",
+    "fields": {
+      "goal": "user_request",
+      "current_state": "state_snapshot",
+      "available_tools": "tool_inventory"
+    },
+    "question": {
+      "name": "tool_selection",
+      "type": "choice",
+      "instructions": "Choose the available next tool that most directly obtains the missing evidence for the goal. Use what has already been observed and the tools' stated prerequisites."
+    },
+    "signal": "suggest_read_tool",
+    "candidates": {
+      "field": "available_tools",
+      "value": "id",
+      "description": "description"
+    }
+  }
+}

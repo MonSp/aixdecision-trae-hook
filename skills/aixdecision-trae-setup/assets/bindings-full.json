@@ -1,0 +1,69 @@
+{
+  "schema": 2,
+  "bindings": [
+    {
+      "event": "navigation.choose_next_file",
+      "tool": "Grep",
+      "synth": "search",
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "navigation.choose_next_file",
+      "tool": "Glob",
+      "synth": "search",
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "navigation.choose_next_file",
+      "tool": "Read",
+      "synth": "readgate",
+      "matchInput": "file_path",
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "context.before_compact_output",
+      "tool": "Shell",
+      "synth": "output",
+      "minOutputChars": 200,
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "context.before_compact_output",
+      "tool": "Bash",
+      "synth": "output",
+      "minOutputChars": 200,
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "navigation.choose_next_file",
+      "tool": "mcp_aix-evidence_aix_navigate",
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "code.check_concrete_behavior",
+      "tool": "mcp_aix-evidence_aix_behavior",
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "review.check_test_assertion",
+      "tool": "mcp_aix-evidence_aix_test_rule",
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "context.before_compact_output",
+      "tool": "mcp_aix-evidence_aix_retention",
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "dispatch.select_read_tool",
+      "tool": "mcp_aix-evidence_aix_tool_choice",
+      "historyGoal": "Decision goal:"
+    },
+    {
+      "event": "delivery.before_handoff",
+      "tool": "mcp_aix-evidence_aix_handoff",
+      "verificationTool": "mcp_aix-evidence_aix_verify_handoff",
+      "historyGoal": "Decision goal:"
+    }
+  ]
+}

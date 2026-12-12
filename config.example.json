@@ -1,0 +1,4 @@
+{
+  "url": "http://<decision-service-host>:8090/v1/decisions",
+  "apiKey": "<AIXDECISION_API_KEY>"
+}

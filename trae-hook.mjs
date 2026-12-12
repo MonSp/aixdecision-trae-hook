@@ -1,0 +1,402 @@
+// SPDX-License-Identifier: Apache-2.0
+// TRAE adapter for the aiXdecision hook runtime (harness/claude-code/hook.mjs).
+//
+// TRAE compatibility shims, in one place:
+// * SessionStart injects AIXDECISION_URL into the session env file (TRAE_ENV_FILE).
+// * UserPromptSubmit records the prompt as a transcript row named after the session,
+//   because TRAE provides no `transcript_path`; bindings with a `historyGoal` marker
+//   ("Decision goal:") then recover the goal exactly as on Claude Code.
+// * PreToolUse / PostToolUse delegate the tested hook.mjs unchanged, injecting the
+//   synthetic transcript path. PostToolUseFailure does not exist in TRAE and is skipped.
+// * Built-in tools can be bound per project (bindings with a `synth` field) through a
+//   small host evidence adapter:
+//   - Grep/Glob PostToolUse -> navigation.choose_next_file: parse search hits into
+//     search_hits candidates and cache them per session.
+//   - Shell/Bash PostToolUse -> context.before_compact_output: map the command output
+//     into `current_output` (the README `output`-mapping example) and skip small outputs.
+//   - Read PreToolUse -> a read gate: after a search, the decision model picks the next
+//     file to read and the suggestion is advisory by default; a binding with
+//     `"deny": true` upgrades it to a PreToolUse deny for other search hits. Files
+//     outside the candidate set are not constrained, and any adapter or model
+//     failure opens the gate (reads are never bricked).
+//
+// Decision policy is project-level, per the upstream methodology: only tools bound in
+// the project's .claude/aixdecision/bindings.json trigger decisions, and the machine
+// default runtime/bindings.json stays empty. Each dispatch spawns a per-session
+// runtime view so concurrent projects never see each other's bindings.
+import { spawn, execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { appendFile, cp, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const runtimeDir = join(here, "runtime");
+const transcriptsDir = join(here, "transcripts");
+const GOAL_MARKER = "Decision goal:";
+const EMPTY_BINDINGS = JSON.stringify({ schema: 2, bindings: [] });
+
+const { runHarnessDecision } = await import(pathToFileURL(join(runtimeDir, "harness", "decision.mjs")).href);
+const { statePath, writeOnce } = await import(pathToFileURL(join(runtimeDir, "harness", "claude-code", "receipts.mjs")).href);
+
+// Machine-specific endpoint settings live in config.json next to this file
+// (written by install.ps1); environment variables take precedence.
+const config = existsSync(join(here, "config.json"))
+  ? JSON.parse(await readFile(join(here, "config.json"), "utf8"))
+  : {};
+const DECISION_URL = process.env.AIXDECISION_URL ?? config.url ?? "http://127.0.0.1:8090/v1/decisions";
+const API_KEY = process.env.AIXDECISION_API_KEY ?? config.apiKey ?? "";
+
+// ---- host evidence adapter for built-in tools ----
+
+function responseText(toolResponse) {
+  if (typeof toolResponse === "string") return toolResponse;
+  if (Array.isArray(toolResponse)) {
+    return toolResponse.map(block => (typeof block === "string" ? block
+      : block?.type === "text" ? String(block.text ?? "") : "")).join("\n");
+  }
+  if (toolResponse && typeof toolResponse === "object") {
+    for (const key of ["content", "stdout", "output", "text"]) {
+      if (typeof toolResponse[key] === "string") return toolResponse[key];
+    }
+    try { return JSON.stringify(toolResponse); } catch { return ""; }
+  }
+  return "";
+}
+
+const normalizePath = value => String(value ?? "").replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+// 候选值来自工具输出（常为相对路径），file_path 为绝对路径，按尾段比较。
+const sameFile = (a, b) => {
+  const x = normalizePath(a);
+  const y = normalizePath(b);
+  return x === y || x.endsWith("/" + y) || y.endsWith("/" + x);
+};
+const pathLike = value => /[\\/]/.test(value) || /^[^\s:]+\.[A-Za-z0-9_]+$/.test(value);
+// files_with_matches 输出是裸路径，可能带 Windows 盘符（D:\...），冒号不能当分隔符。
+const barePath = value => value.length < 260 &&
+  /^(?:[A-Za-z]:[\\/])?[^:*?"<>|]+$/.test(value) && pathLike(value);
+
+function parseSearchCandidates(text) {
+  const seen = new Set();
+  const candidates = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    let path = null;
+    let description = "";
+    const hit = line.match(/^(.+?):(\d+):(.*)$/);
+    if (hit && pathLike(hit[1])) {
+      path = hit[1].trim();
+      description = hit[3].trim().slice(0, 100);
+    } else if (barePath(line)) {
+      path = line;
+      description = (line.split(/[\\/]/).filter(Boolean).pop() ?? "").slice(0, 100);
+    }
+    if (!path) continue;
+    const key = normalizePath(path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    // routes.json 的候选规范：search_hits 条目为 { path, symbol }
+    candidates.push({ path, symbol: description });
+    if (candidates.length >= 40) break;
+  }
+  return candidates;
+}
+
+const stateFile = sessionId => join(transcriptsDir, sessionId + ".state.json");
+
+async function readState(sessionId) {
+  try { return JSON.parse(await readFile(stateFile(sessionId), "utf8")); } catch { return {}; }
+}
+
+async function writeState(sessionId, state) {
+  await writeFile(stateFile(sessionId), JSON.stringify(state), { mode: 0o600 });
+}
+
+async function transcriptGoal(sessionId) {
+  try {
+    const data = (await readFile(join(transcriptsDir, sessionId + ".jsonl"), "utf8")).slice(-256 * 1024);
+    for (const row of data.split("\n").reverse()) {
+      if (!row.trim()) continue;
+      let message;
+      try { message = JSON.parse(row); } catch { continue; }
+      const content = message?.message?.content;
+      const blocks = typeof content === "string" ? [content] : Array.isArray(content)
+        ? content.filter(part => part?.type === "text").map(part => part.text) : [];
+      const line = blocks.join("\n").split("\n").find(text => text.startsWith(GOAL_MARKER));
+      const value = line?.slice(GOAL_MARKER.length).trim();
+      if (value) return value.slice(0, 4096);
+    }
+  } catch { /* no transcript, no goal */ }
+  return null;
+}
+
+function denyOutput(reason) {
+  return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny",
+    permissionDecisionReason: reason } };
+}
+
+function advisoryOutput(context) {
+  return { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: context } };
+}
+
+// TRAE 的工具命名与 Claude Code 不同：命令执行类可能叫 RunCommand/Exec，MCP 工具
+// 经 DeferExecuteTool 派发时 hook 侧看到的是派发器名，真实工具名在 tool_input 里。
+const SHELL_NAMES = new Set(["shell", "bash", "runcommand", "run_command", "exec", "executecommand", "terminal"]);
+const DEFERRED_DISPATCH = /^(defer_?execute_?tool|defertool|call_?tool|tool_?call)$/i;
+
+function incomingToolName(input) {
+  const raw = String(input.tool_name ?? "");
+  const inner = input.tool_input?.toolName ?? input.tool_input?.tool_name ?? input.tool_input?.name;
+  return DEFERRED_DISPATCH.test(raw) && typeof inner === "string" ? inner : raw;
+}
+
+// 返回命中的绑定行；bound=false 表示这是 verificationTool（上游按它自己匹配）。
+// TRAE 的 MCP 工具名形如 mcp__<server>__<tool>，绑定表里写的是 mcp_<server>_<tool>，
+// 因此按"完全相等 → 后缀 aix_navigate"两级匹配。
+function resolveBinding(input, bindings) {
+  const raw = incomingToolName(input);
+  const names = new Set([raw.toLowerCase()]);
+  const nested = raw.match(/^mcp__.+?__(.+)$/);
+  if (nested) names.add(nested[1].toLowerCase());
+  const matches = (value, candidates) => {
+    const item = String(value ?? "").toLowerCase();
+    return candidates.some(name => item === name || item.endsWith("_" + name));
+  };
+  const byTool = bindings.find(row => names.has(String(row.tool).toLowerCase()));
+  if (byTool) return { binding: byTool, name: byTool.tool, bound: true };
+  if ([...names].some(name => SHELL_NAMES.has(name))) {
+    const shell = bindings.find(row => SHELL_NAMES.has(String(row.tool).toLowerCase()));
+    if (shell) return { binding: shell, name: shell.tool, bound: true };
+  }
+  const bySuffix = bindings.find(row => row.tool && matches(row.tool, [...names]));
+  if (bySuffix) return { binding: bySuffix, name: bySuffix.tool, bound: true };
+  const verifier = bindings.find(row => row.verificationTool && matches(row.verificationTool, [...names]));
+  if (verifier) return { binding: verifier, name: verifier.verificationTool, bound: false };
+  return null;
+}
+
+// runtime 的工作树身份强依赖 Git；非 git 项目只保留门禁与候选缓存，
+// 不把 Post 建议委托给 runtime（否则每次工具调用都注回 invalid_evidence 噪音）。
+async function inGitWorktree(project) {
+  return new Promise(resolve => {
+    execFile("git", ["-C", project, "rev-parse", "--show-toplevel"], { timeout: 3500 },
+      error => resolve(!error));
+  });
+}
+
+// Read gate: after Grep/Glob produced candidates, the model picks the next file to
+// read. A different search hit gets the suggestion — advisory by default, denied only
+// when the binding explicitly sets `"deny": true`. Anything else passes. Fail-open on
+// every error or non-decided result.
+async function readGate(input, binding, project) {
+  const state = await readState(input.session_id);
+  const candidates = Array.isArray(state.candidates) ? state.candidates : [];
+  const requested = input.tool_input?.[binding.matchInput ?? "file_path"]
+    ?? input.tool_input?.file_path ?? input.tool_input?.path;
+  if (candidates.length < 2 || typeof requested !== "string" || !requested) return null;
+  const inCandidates = candidates.some(item => sameFile(item.path, requested));
+  if (!inCandidates) {
+    // 不在检索候选内：本次搜索门禁不约束该读取。
+    await writeState(input.session_id, { ...state, reads: [...(state.reads ?? []), requested].slice(-50) }).catch(() => {});
+    return null;
+  }
+  const goal = await transcriptGoal(input.session_id);
+  if (!goal) return null;
+  const evidence = {
+    goal,
+    observation: `请求读取文件: ${requested}；会话已读: ${(state.reads ?? []).slice(-8).join(", ") || "无"}`,
+    search_hits: candidates,
+    sources: {
+      goal: { event_id: input.session_id, source: "TRAE transcript user message" },
+      observation: { event_id: input.tool_use_id, source: "TRAE PreToolUse tool_input" },
+      search_hits: { event_id: input.session_id, source: "TRAE Grep/Glob tool_response" },
+    },
+  };
+  const result = await runHarnessDecision({ event: binding.event, evidence },
+    { url: DECISION_URL, apiKey: API_KEY, timeoutMs: 8000 });
+  const approved = result.status === "decided" && sameFile(result.value, requested);
+  const blocking = binding.deny === true;
+  const outcome = approved ? "continue"
+    : result.status !== "decided" ? "fail-open"
+    : blocking ? "deny" : "advisory";
+  try {
+    await writeOnce(await statePath(project, "receipts", input.session_id, input.tool_use_id + ".PreToolUse.json"), {
+      schema: 2, session: input.session_id, call: input.tool_use_id, tool: input.tool_name,
+      hook: "PreToolUse", event: binding.event, outcome, gate: "read-next-file",
+      result: { status: result.status, signal: result.signal, value: result.value },
+    });
+  } catch { /* 回执写入失败不影响工具执行 */ }
+  const reads = outcome === "deny" ? state.reads ?? []
+    : [...(state.reads ?? []), requested].slice(-50);
+  const next = approved
+    ? candidates.filter(item => !sameFile(item.path, requested))
+    : candidates;
+  await writeState(input.session_id, { ...state, reads, candidates: next }).catch(() => {});
+  if (approved || result.status !== "decided") return null;
+  const suggestion = `aiXdecision 代码导航: 检索候选中最直接的下一项读取是 ${result.value}（当前请求: ${requested}）。`;
+  if (blocking) {
+    return denyOutput(suggestion + "请先读取建议文件；如确需读取其它文件，可用 Grep 重新检索刷新候选后重试。");
+  }
+  return advisoryOutput(suggestion + "建议优先读取该文件；如确需读取其它文件可继续。");
+}
+
+async function handleBuiltin(input, binding, project, configText) {
+  if (binding.synth === "readgate") {
+    if (input.hook_event_name !== "PreToolUse") return null;
+    const gate = await readGate(input, binding, project).catch(() => null);
+    return gate ? { code: 0, stdout: JSON.stringify(gate) + "\n" } : null;
+  }
+  const delegateable = await inGitWorktree(project);
+  if (input.hook_event_name === "PreToolUse") return delegateable ? delegate(input, configText) : null; // tool-starts 记录，供 Post 配对
+
+  const text = responseText(input.tool_response);
+  if (binding.synth === "search") {
+    const candidates = parseSearchCandidates(text);
+    const state = await readState(input.session_id);
+    if (candidates.length) await writeState(input.session_id, { ...state, candidates }).catch(() => {});
+    if (candidates.length < 2 || !delegateable) return null; // 候选不足或非 git 项目，静默跳过
+    input.tool_response = { aixdecision: { event: binding.event, fields: {
+      observation: `检索参数 ${JSON.stringify(input.tool_input ?? {}).slice(0, 300)}；命中 ${candidates.length} 个候选文件`,
+      search_hits: candidates,
+    } } };
+    return delegate(input, configText);
+  }
+  if (binding.synth === "output") {
+    if (text.trim().length < (binding.minOutputChars ?? 200)) return null; // 输出过小，不值得评估
+    if (!delegateable) return null;
+    const state = await readState(input.session_id);
+    const goal = await transcriptGoal(input.session_id);
+    input.tool_response = { aixdecision: { event: binding.event, fields: {
+      already_known: `当前目标: ${goal ?? "未知"}；已读文件: ${(state.reads ?? []).slice(-8).join(", ") || "无"}`
+        + `；检索候选 ${(state.candidates ?? []).length} 个`,
+      current_output: text.length > 6000 ? text.slice(0, 6000) + "\n...(截断)" : text,
+    } } };
+    return delegate(input, configText);
+  }
+  return null;
+}
+
+async function delegate(input, configText) {
+  // Per-session runtime view: the upstream hook reads bindings relative to its own
+  // file, so each session gets its own runtime copy and bindings to keep concurrent
+  // projects from seeing each other's policy.
+  const sessionRuntime = join(transcriptsDir, input.session_id + ".runtime");
+  const sessionHook = join(sessionRuntime, "harness", "claude-code", "hook.mjs");
+  if (!existsSync(sessionHook)) {
+    const tmp = sessionRuntime + "." + randomUUID();
+    await cp(runtimeDir, tmp, { recursive: true });
+    try {
+      await rename(tmp, sessionRuntime); // atomic claim; a concurrent dispatch may win
+    } catch {
+      await rm(tmp, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  const staged = join(sessionRuntime, "bindings." + randomUUID() + ".json");
+  await writeFile(staged, configText ?? EMPTY_BINDINGS);
+  await rename(staged, join(sessionRuntime, "bindings.json"));
+  const run = await new Promise(resolve => {
+    const child = spawn(process.execPath, [sessionHook], {
+      stdio: ["pipe", "pipe", "inherit"],
+      // The decision endpoint is fixed on this machine; pass it directly so the
+      // dispatch works even when the SessionStart env injection was blocked.
+      env: {
+        ...process.env,
+        CLAUDE_PROJECT_DIR: input.projectDir,
+        AIXDECISION_URL: DECISION_URL,
+        ...(API_KEY ? { AIXDECISION_API_KEY: API_KEY } : {}),
+      },
+    });
+    let stdout = "";
+    child.stdout.on("data", chunk => { stdout += chunk; });
+    child.on("close", code => resolve({ code, stdout }));
+    child.stdin.end(JSON.stringify(input));
+  });
+  return run;
+}
+
+async function main() {
+  await mkdir(transcriptsDir, { recursive: true });
+  const chunks = [];
+  for await (const part of process.stdin) chunks.push(part);
+  const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const event = input.hook_event_name;
+
+  if (event === "SessionStart") {
+    const envFile = process.env.TRAE_ENV_FILE ?? process.env.CLAUDE_ENV_FILE;
+    if (envFile) {
+      await appendFile(envFile,
+        `AIXDECISION_URL=${DECISION_URL}\n` +
+        (API_KEY ? `AIXDECISION_API_KEY=${API_KEY}\n` : "") +
+        "AIXDECISION_TIMEOUT_MS=20000\n");
+    }
+    return;
+  }
+
+  if (event === "UserPromptSubmit") {
+    await mkdir(transcriptsDir, { recursive: true });
+    const prompt = String(input.prompt ?? "");
+    const firstLine = prompt.split("\n").find(line => line.trim()) ?? "";
+    const row = {
+      type: "user", sessionId: input.session_id, uuid: randomUUID(),
+      message: { role: "user", content: [{ type: "text", text: `${GOAL_MARKER} ${firstLine}`.slice(0, 4096) }] },
+    };
+    await appendFile(join(transcriptsDir, input.session_id + ".jsonl"), JSON.stringify(row) + "\n");
+    return;
+  }
+
+  if (event !== "PreToolUse" && event !== "PostToolUse") return;
+
+  const rawProject = process.env.CLAUDE_PROJECT_DIR ?? input.cwd ?? process.cwd();
+  // statePath 严格比较 realpath(path) === path；Windows 下盘符大小写不一致会让回执写入抛错。
+  const project = await realpath(rawProject).catch(() => rawProject);
+  // Project-level policy: the project's bindings are the only decision policy;
+  // without them no tool is bound and no decision runs.
+  const projectBindings = join(project, ".claude", "aixdecision", "bindings.json");
+  const configText = existsSync(projectBindings)
+    ? await readFile(projectBindings, "utf8")
+    : EMPTY_BINDINGS;
+  let bindings = [];
+  try { bindings = JSON.parse(configText).bindings ?? []; } catch { /* 无效项目配置：不绑定任何工具 */ }
+
+  const transcript = join(transcriptsDir, input.session_id + ".jsonl");
+  if (existsSync(transcript)) input.transcript_path = transcript;
+  input.projectDir = project;
+
+  const rawTool = String(input.tool_name ?? "");
+  const match = resolveBinding(input, bindings);
+  // 诊断：记录 TRAE 实际传入的工具名，便于发现命名差异（RunCommand / DeferExecuteTool 等）。
+  await appendFile(join(transcriptsDir, "tool-names.log"),
+    JSON.stringify({ at: new Date().toISOString(), hook: event, call: input.tool_use_id ?? null,
+      tool: rawTool, matched: match?.binding.tool ?? null,
+      inputKeys: Object.keys(input.tool_input ?? {}).slice(0, 12) }) + "\n")
+    .catch(() => {});
+  if (match) input.tool_name = match.bound ? match.binding.tool : match.binding.verificationTool;
+  // TRAE 把 MCP 工具参数包在 tool_input.args（实测）或 params/arguments 下；上游门禁
+  // 按扁平 tool_input.verification_ref 读取，这里逐层提升到顶层（已有的键不覆盖）。
+  for (let depth = 0; depth < 3; depth++) {
+    const ti = input.tool_input;
+    if (!ti || typeof ti !== "object") break;
+    const key = ["args", "params", "arguments"]
+      .find(name => ti[name] && typeof ti[name] === "object" && !Array.isArray(ti[name]));
+    if (!key) break;
+    const inner = ti[key];
+    if (Object.keys(inner).every(name => name in ti)) break;
+    input.tool_input = { ...inner, ...ti };
+  }
+  // TRAE 可能对同一次工具调用触发多次 Post 钩子；上游回执用 writeOnce 写入，第二次会
+  // 冲突并落进 catch，输出 {"status":"invalid_evidence"} 噪音。已有回执就静默跳过。
+  if (event === "PostToolUse" && match) {
+    const done = join(project, ".claude", "aixdecision", "receipts", input.session_id,
+      input.tool_use_id + ".PostToolUse.json");
+    if (existsSync(done)) return;
+  }
+  const builtin = match?.bound && match.binding.synth ? match.binding : null;
+  const run = builtin ? await handleBuiltin(input, builtin, project, configText)
+    : match ? await delegate(input, configText) : null;
+  if (run?.stdout?.trim()) process.stdout.write(run.stdout);
+  process.exitCode = run?.code ?? 0;
+}
+
+main().catch(() => { /* never block the agent on adapter failure */ });

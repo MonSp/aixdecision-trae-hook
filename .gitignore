@@ -1,0 +1,6 @@
+# Local runtime configuration (contains the API key)
+config.json
+# Local runtime artifacts
+transcripts/
+usage.jsonl
+*.zip
