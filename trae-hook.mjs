@@ -3,9 +3,12 @@
 //
 // TRAE compatibility shims, in one place:
 // * SessionStart injects AIXDECISION_URL into the session env file (TRAE_ENV_FILE).
-// * UserPromptSubmit records the prompt as a transcript row named after the session,
-//   because TRAE provides no `transcript_path`; bindings with a `historyGoal` marker
-//   ("Decision goal:") then recover the goal exactly as on Claude Code.
+// * UserPromptSubmit records each prompt as a transcript row named after the session,
+//   because TRAE provides no `transcript_path`. A line starting with the `historyGoal`
+//   marker ("Decision goal:") is an explicit goal statement: the most recent one wins
+//   and stays effective until a later one revises it (goals emerge over turns). Without
+//   any explicit line the goal falls back to a composite of the session's initial
+//   request and its most recent message.
 // * PreToolUse / PostToolUse delegate the tested hook.mjs unchanged, injecting the
 //   synthetic transcript path. PostToolUseFailure does not exist in TRAE and is skipped.
 // * Built-in tools can be bound per project (bindings with a `synth` field) through a
@@ -114,6 +117,10 @@ async function writeState(sessionId, state) {
   await writeFile(stateFile(sessionId), JSON.stringify(state), { mode: 0o600 });
 }
 
+// 目标两级来源：
+// ① 显式 `Decision goal:` 行——sticky：逆序取最近一条，持续有效直到被下一条修订
+//   （目标随对话逐渐澄清，每次修订就是一行新标记）。
+// ② 无显式行时的复合回退——初始请求 + 最近一条发言（起点与当前焦点都在）。
 async function transcriptGoal(sessionId) {
   try {
     const data = (await readFile(join(transcriptsDir, sessionId + ".jsonl"), "utf8")).slice(-256 * 1024);
@@ -128,8 +135,19 @@ async function transcriptGoal(sessionId) {
       const value = line?.slice(GOAL_MARKER.length).trim();
       if (value) return value.slice(0, 4096);
     }
-  } catch { /* no transcript, no goal */ }
-  return null;
+  } catch { /* no transcript */ }
+  const state = await readState(sessionId);
+  return compositeGoal(state.firstLine, state.lastLine);
+}
+
+function compositeGoal(first, last) {
+  const initial = String(first ?? "").trim();
+  const current = String(last ?? "").trim();
+  if (!initial && !current) return null;
+  const goal = initial && current && initial !== current
+    ? `初始请求: ${initial}；当前指示: ${current}`
+    : `当前任务: ${initial || current}`;
+  return goal.slice(0, 4096);
 }
 
 function denyOutput(reason) {
@@ -252,12 +270,14 @@ async function handleBuiltin(input, binding, project, configText) {
   if (input.hook_event_name === "PreToolUse") return delegateable ? delegate(input, configText) : null; // tool-starts 记录，供 Post 配对
 
   const text = responseText(input.tool_response);
+  const goal = await transcriptGoal(input.session_id);
   if (binding.synth === "search") {
     const candidates = parseSearchCandidates(text);
     const state = await readState(input.session_id);
     if (candidates.length) await writeState(input.session_id, { ...state, candidates }).catch(() => {});
-    if (candidates.length < 2 || !delegateable) return null; // 候选不足或非 git 项目，静默跳过
+    if (candidates.length < 2 || !delegateable || !goal) return null; // 候选不足/非 git 项目/无目标，静默跳过
     input.tool_response = { aixdecision: { event: binding.event, fields: {
+      goal,
       observation: `检索参数 ${JSON.stringify(input.tool_input ?? {}).slice(0, 300)}；命中 ${candidates.length} 个候选文件`,
       search_hits: candidates,
     } } };
@@ -265,17 +285,52 @@ async function handleBuiltin(input, binding, project, configText) {
   }
   if (binding.synth === "output") {
     if (text.trim().length < (binding.minOutputChars ?? 200)) return null; // 输出过小，不值得评估
-    if (!delegateable) return null;
+    if (!delegateable || !goal) return null;
     const state = await readState(input.session_id);
-    const goal = await transcriptGoal(input.session_id);
     input.tool_response = { aixdecision: { event: binding.event, fields: {
-      already_known: `当前目标: ${goal ?? "未知"}；已读文件: ${(state.reads ?? []).slice(-8).join(", ") || "无"}`
+      goal,
+      already_known: `当前目标: ${goal}；已读文件: ${(state.reads ?? []).slice(-8).join(", ") || "无"}`
         + `；检索候选 ${(state.candidates ?? []).length} 个`,
       current_output: text.length > 6000 ? text.slice(0, 6000) + "\n...(截断)" : text,
     } } };
     return delegate(input, configText);
   }
   return null;
+}
+
+// MCP 取证信封缺 goal 时补上。上游 historyGoal 回退只看最近一条用户消息，无显式标记
+// 行时取不到目标；这里直接用适配层的 sticky/复合目标填入信封（工具自带 goal 时不覆盖）。
+async function withGoal(input) {
+  const goal = await transcriptGoal(input.session_id).catch(() => null);
+  if (!goal) return;
+  const patch = node => {
+    const fields = node?.aixdecision?.fields;
+    if (fields && typeof fields === "object" && fields.goal == null) fields.goal = goal;
+  };
+  const patchText = text => {
+    if (typeof text !== "string" || !text.trim().startsWith("{")) return text;
+    try {
+      const obj = JSON.parse(text);
+      patch(obj);
+      return JSON.stringify(obj);
+    } catch { return text; }
+  };
+  const resp = input.tool_response;
+  if (typeof resp === "string") {
+    input.tool_response = patchText(resp);
+  } else if (Array.isArray(resp)) {
+    for (const block of resp) {
+      if (block && typeof block === "object" && typeof block.text === "string") block.text = patchText(block.text);
+    }
+  } else if (resp && typeof resp === "object") {
+    patch(resp);
+    if (resp.structuredContent && typeof resp.structuredContent === "object") patch(resp.structuredContent);
+    if (Array.isArray(resp.content)) {
+      for (const block of resp.content) {
+        if (block && typeof block === "object" && typeof block.text === "string") block.text = patchText(block.text);
+      }
+    }
+  }
 }
 
 async function delegate(input, configText) {
@@ -337,12 +392,20 @@ async function main() {
   if (event === "UserPromptSubmit") {
     await mkdir(transcriptsDir, { recursive: true });
     const prompt = String(input.prompt ?? "");
-    const firstLine = prompt.split("\n").find(line => line.trim()) ?? "";
+    const firstLine = (prompt.split("\n").find(line => line.trim()) ?? "").trim().slice(0, 2000);
+    // 记录原始发言，不自动打 goal 标记——显式 `Decision goal:` 行由 transcriptGoal 识别
+    // （sticky），无标记时用 firstLine/lastLine 组成复合回退目标。
     const row = {
       type: "user", sessionId: input.session_id, uuid: randomUUID(),
-      message: { role: "user", content: [{ type: "text", text: `${GOAL_MARKER} ${firstLine}`.slice(0, 4096) }] },
+      message: { role: "user", content: [{ type: "text", text: prompt.slice(0, 4096) }] },
     };
     await appendFile(join(transcriptsDir, input.session_id + ".jsonl"), JSON.stringify(row) + "\n");
+    const state = await readState(input.session_id);
+    await writeState(input.session_id, {
+      ...state,
+      firstLine: state.firstLine ?? firstLine,
+      lastLine: firstLine,
+    }).catch(() => {});
     return;
   }
 
@@ -393,6 +456,7 @@ async function main() {
     if (existsSync(done)) return;
   }
   const builtin = match?.bound && match.binding.synth ? match.binding : null;
+  if (!builtin && match && event === "PostToolUse") await withGoal(input);
   const run = builtin ? await handleBuiltin(input, builtin, project, configText)
     : match ? await delegate(input, configText) : null;
   if (run?.stdout?.trim()) process.stdout.write(run.stdout);
