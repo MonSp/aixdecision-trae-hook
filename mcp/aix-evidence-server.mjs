@@ -12,6 +12,11 @@ import { randomUUID } from "node:crypto";
 const text = value => JSON.stringify(value, null, 2);
 const str = { type: "string" };
 const optStr = { type: "string" };
+const goalStr = {
+  type: "string",
+  description: "The current task goal as you understand it now (it evolves as the task clarifies). " +
+    "Always pass it when known; without it the hook falls back to recorded goal statements.",
+};
 
 // verification_ref 必须放在 aixdecision 对象内：上游 evidence.mjs 只从该对象读取引用。
 function envelope(event, fields, extra = {}) {
@@ -28,6 +33,20 @@ function fail(id, message) {
 
 const TOOLS = [
   {
+    name: "aix_goal",
+    description: "Report the current task goal to aiXdecision. The goal emerges over turns: call " +
+      "this once when the task goal becomes clear, and again whenever it changes or refines. " +
+      "The most recent report (or explicit user goal line) drives all aiXdecision suggestions.",
+    goalTool: true,
+    schema: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "Current task goal, one or two sentences." },
+      },
+      required: ["goal"],
+    },
+  },
+  {
     name: "aix_navigate",
     description: "Submit code-search evidence and ask aiXdecision which file to read next. " +
       "Use after gathering search candidates (TRAE built-in search is fine).",
@@ -35,7 +54,7 @@ const TOOLS = [
     schema: {
       type: "object",
       properties: {
-        goal: optStr,
+        goal: goalStr,
         observation: { type: "string", description: "The observed symptom or finding driving the search." },
         search_hits: {
           type: "array",
@@ -62,7 +81,7 @@ const TOOLS = [
     schema: {
       type: "object",
       properties: {
-        goal: optStr,
+        goal: goalStr,
         code: { type: "string", description: "The implementation under review." },
         inputs: { type: "string", description: "The concrete inputs / runtime observation." },
         behavior_claim: { type: "string", description: "The claim to verify, phrased as yes/no." },
@@ -79,7 +98,7 @@ const TOOLS = [
     schema: {
       type: "object",
       properties: {
-        goal: optStr,
+        goal: goalStr,
         rule: { type: "string", description: "The assertion rule / policy text." },
         production_code: { type: "string" },
         test_code: { type: "string" },
@@ -98,7 +117,7 @@ const TOOLS = [
     schema: {
       type: "object",
       properties: {
-        goal: optStr,
+        goal: goalStr,
         already_known: { type: "string", description: "What is already established about the goal." },
         current_output: { type: "string", description: "The tool output being considered for retention." },
       },
@@ -114,7 +133,7 @@ const TOOLS = [
     schema: {
       type: "object",
       properties: {
-        goal: optStr,
+        goal: goalStr,
         current_state: { type: "string", description: "What has been observed so far." },
         available_tools: {
           type: "array",
@@ -140,7 +159,7 @@ const TOOLS = [
     schema: {
       type: "object",
       properties: {
-        goal: optStr,
+        goal: goalStr,
         acceptance: {
           type: "array",
           description: "Acceptance conditions, one per item. Required by the completion gate.",
@@ -191,6 +210,13 @@ const TOOLS = [
 function callTool(name, args) {
   const tool = TOOLS.find(t => t.name === name);
   if (!tool) return { isError: true, content: [{ type: "text", text: `Unknown tool: ${name}` }] };
+  if (tool.goalTool) {
+    // 不是决策事件：目标上报由 hook 侧捕获进会话状态（MCP 进程拿不到 session_id）。
+    const goal = String(args?.goal ?? "").trim();
+    return goal
+      ? { content: [{ type: "text", text: JSON.stringify({ ok: true, goal }) }] }
+      : { isError: true, content: [{ type: "text", text: "Missing goal" }] };
+  }
   if (tool.handoff) {
     // call_id_seen：确认宿主是否把 PreToolUse 的 updatedInput 透传给 MCP 工具。
     // 为 null 说明宿主按 schema 或其他规则丢弃了注入字段，工具侧无法做一次性核销。

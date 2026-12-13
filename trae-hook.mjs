@@ -117,11 +117,12 @@ async function writeState(sessionId, state) {
   await writeFile(stateFile(sessionId), JSON.stringify(state), { mode: 0o600 });
 }
 
-// 目标两级来源：
-// ① 显式 `Decision goal:` 行——sticky：逆序取最近一条，持续有效直到被下一条修订
-//   （目标随对话逐渐澄清，每次修订就是一行新标记）。
-// ② 无显式行时的复合回退——初始请求 + 最近一条发言（起点与当前焦点都在）。
+// 目标三级来源：
+// ① 最近一次目标声明生效——agent 通过 MCP `aix_goal` 上报（hook 侧捕获进会话状态），
+//   或用户在消息里写显式 `Decision goal:` 行；谁更新谁生效（目标随对话逐渐澄清）。
+// ② 无任何声明时的复合回退——初始请求 + 最近一条发言（起点与当前焦点都在）。
 async function transcriptGoal(sessionId) {
+  let marker = null;
   try {
     const data = (await readFile(join(transcriptsDir, sessionId + ".jsonl"), "utf8")).slice(-256 * 1024);
     for (const row of data.split("\n").reverse()) {
@@ -133,10 +134,19 @@ async function transcriptGoal(sessionId) {
         ? content.filter(part => part?.type === "text").map(part => part.text) : [];
       const line = blocks.join("\n").split("\n").find(text => text.startsWith(GOAL_MARKER));
       const value = line?.slice(GOAL_MARKER.length).trim();
-      if (value) return value.slice(0, 4096);
+      if (value) {
+        marker = { value: value.slice(0, 4096), at: Date.parse(message.at ?? "") || 0 };
+        break;
+      }
     }
   } catch { /* no transcript */ }
   const state = await readState(sessionId);
+  const agent = state.agentGoal
+    ? { value: String(state.agentGoal).slice(0, 4096), at: Date.parse(state.agentGoalAt ?? "") || 0 }
+    : null;
+  // 同时存在时取更新的一条；时间戳缺失的历史行视为最早。
+  const declared = [marker, agent].filter(Boolean).sort((a, b) => b.at - a.at)[0];
+  if (declared) return declared.value;
   return compositeGoal(state.firstLine, state.lastLine);
 }
 
@@ -396,7 +406,7 @@ async function main() {
     // 记录原始发言，不自动打 goal 标记——显式 `Decision goal:` 行由 transcriptGoal 识别
     // （sticky），无标记时用 firstLine/lastLine 组成复合回退目标。
     const row = {
-      type: "user", sessionId: input.session_id, uuid: randomUUID(),
+      type: "user", sessionId: input.session_id, uuid: randomUUID(), at: new Date().toISOString(),
       message: { role: "user", content: [{ type: "text", text: prompt.slice(0, 4096) }] },
     };
     await appendFile(join(transcriptsDir, input.session_id + ".jsonl"), JSON.stringify(row) + "\n");
@@ -447,6 +457,19 @@ async function main() {
     const inner = ti[key];
     if (Object.keys(inner).every(name => name in ti)) break;
     input.tool_input = { ...inner, ...ti };
+  }
+  // agent 目标反馈：aix_goal 不是决策事件，只把 agent 在执行中上报的当前任务目标写进
+  // 会话状态（MCP 进程拿不到 session_id，hook 侧知道），后续决策链统一取最近一次声明。
+  if (/(^|__)aix_?goal$/i.test(rawTool)) {
+    const goal = String(input.tool_input?.goal ?? input.tool_input?.args?.goal
+      ?? input.tool_input?.params?.goal ?? "").trim();
+    if (goal && input.session_id) {
+      const state = await readState(input.session_id);
+      await writeState(input.session_id, {
+        ...state, agentGoal: goal.slice(0, 4096), agentGoalAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
+    return;
   }
   // TRAE 可能对同一次工具调用触发多次 Post 钩子；上游回执用 writeOnce 写入，第二次会
   // 冲突并落进 catch，输出 {"status":"invalid_evidence"} 噪音。已有回执就静默跳过。

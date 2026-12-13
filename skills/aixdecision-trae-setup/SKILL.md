@@ -42,7 +42,7 @@ The MCP evidence tools return `{ aixdecision: { event, fields } }` themselves; b
 1. **`<project>/.claude/aixdecision/bindings.json`** — copy [assets/bindings-full.json](assets/bindings-full.json) and drop unneeded entries for a minimal wiring. Field notes:
    - `tool` takes a canonical name. Built-ins are `Grep`/`Glob`/`Read`/`Shell`/`Bash`; the adapter normalizes TRAE's host names (`RunCommand`, `Exec`, deferred dispatch names) onto those rows. MCP tools use `mcp_<server>_<tool>`; the adapter matches the exact name or the `<tool>` suffix, so TRAE's `mcp__<server>__<tool>` form hits the same row.
    - `synth` selects the host evidence synthesis for built-ins: `search` (search candidates from Grep/Glob), `output` (output retention on command results), `readgate` (read gate on Read). MCP tools carry their own envelope and need none.
-   - `historyGoal` stays `"Decision goal:"` — a user message line starting with that marker is an explicit goal statement: the most recent one wins and stays effective until a later one revises it (goals emerge over turns). With no explicit line the adapter falls back to a composite of the session's initial request and its most recent message.
+   - `historyGoal` stays `"Decision goal:"` — the goal is the most recent declaration of it, from either source: the agent reports the evolving goal through the MCP `aix_goal` tool, or a user message line starting with the marker states it explicitly; whichever is newer wins. With no declaration the adapter falls back to a composite of the session's initial request and its most recent message.
    - The Read gate is advisory by default; add `"deny": true` to its entry to deny other search hits. `matchInput` names the input field holding the path (`file_path` by default).
    - `minOutputChars` is a deterministic threshold; smaller outputs never trigger a decision (default 200).
    - The delivery binding also sets `verificationTool`; optional `requiredChecks`, `consumer`, and `output` keep the upstream semantics.
@@ -70,7 +70,7 @@ Then verify with real tool calls:
 
 When wiring completes, tell the user three things:
 
-- **goal rule**: the decision goal is the most recent explicit `Decision goal: ...` line in the conversation; it stays effective until a later line revises it — write one when the task becomes clear or changes direction. With none, the adapter uses a composite of the initial request and the latest message. When calling the MCP evidence tools, pass `goal` yourself (your current statement of the task) — it takes precedence over any transcript fallback, and suggestion quality depends on it.
+- **goal rule**: goals emerge over turns — the agent reports the task goal with `aix_goal` once it becomes clear and again whenever it changes or refines; the most recent report (or explicit `Decision goal: ...` user line) drives every decision. Make it habitual by adding one line to the project's agent instructions: "When the task goal becomes clear or changes, report it via `aix_goal`." With no declaration the adapter uses a composite of the initial request and the latest message. The evidence tools also take `goal` directly — pass it whenever known.
 - **where receipts live**: `.claude/aixdecision/receipts/<session_id>/*.json`, each carrying the outcome (`continue`/`advisory`/`deny`) and the model result; per-call token usage is `result.usage`, and the decision service appends its usage log to the file named by `AIXDECISION_USAGE_LOG` when that variable is set.
 - **delivery gate usage** (when wired): call `aix_verify_handoff` with the acceptance conditions (a non-empty string array), the actual Git `current_revision`, and current-revision receipts shaped `{ check, revision, exit_code }` (unique check names, `exit_code: 0`); it returns the `verification_ref`. Pass that reference unchanged into `aix_handoff`. Insufficient evidence, a stale revision, or a reused reference is denied — each reference passes at most once.
 
@@ -112,7 +112,7 @@ MCP 证据工具自行返回 `{ aixdecision: { event, fields } }` 信封；内�
 1. **`<项目根>/.claude/aixdecision/bindings.json`**——以 [assets/bindings-full.json](assets/bindings-full.json) 为模板，精简接线时删除不需要的条目即可。格式要点：
    - `tool` 用规范名：内置工具是 `Grep`/`Glob`/`Read`/`Shell`/`Bash`，TRAE 的宿主名（`RunCommand`、`Exec`、延迟派发名）由适配层归一到这些绑定行；MCP 工具写 `mcp_<server>_<tool>`，适配层按完全名或 `<tool>` 后缀匹配，TRAE 报告的 `mcp__<server>__<tool>` 命中同一行。
    - `synth` 指定内置工具的宿主证据合成：`search`（Grep/Glob 检索候选）、`output`（命令输出保留）、`readgate`（Read 门禁）。MCP 工具自带信封则不需要。
-   - `historyGoal` 保留 `"Decision goal:"`——用户消息中以该标记开头的行是显式目标声明：最近一条覆盖前一条，之后持续有效直到被修订（sticky，目标随对话逐渐澄清）。全程没有显式行时，适配层用复合回退目标（初始请求 + 最近一条用户发言）。
+   - `historyGoal` 保留 `"Decision goal:"`——目标取"最近一次声明"，声明有两个来源：agent 通过 MCP `aix_goal` 上报随任务演进的目标，或用户消息里以该标记开头的行显式声明；谁更新谁生效。没有任何声明时，适配层用复合回退目标（初始请求 + 最近一条用户发言）。
    - Read 门禁默认只提示不拦截；在该条目加 `"deny": true` 才拒绝其它检索候选。`matchInput` 指定入参里存路径的字段（默认 `file_path`）。
    - `minOutputChars` 是确定性阈值，小于它的输出不触发决策（默认 200）。
    - 交付绑定另写 `verificationTool`；可选 `requiredChecks`、`consumer`、`output` 语义与原版一致。
@@ -140,6 +140,6 @@ MCP 证据工具自行返回 `{ aixdecision: { event, fields } }` 信封；内�
 
 接线完成后告诉用户三件事：
 
-- **goal 规则**：决策目标取对话中最近一行显式 `Decision goal: ...`，它持续有效直到被下一行修订——任务清晰或转向时写一行。全程没有显式行时，适配层用"初始请求 + 最近一条发言"复合回退。调用 MCP 证据工具时请自行传 `goal`（你当前对任务的陈述），它优先于任何轨迹回退，建议质量取决于它。
+- **goal 规则**：目标随对话逐渐梳理——agent 在目标清晰时调用 `aix_goal` 上报，变化或修订时再报；最近一次上报（或用户显式 `Decision goal: ...` 行）驱动所有决策。在项目 Agent 指引里加一条让它成为习惯："任务目标清晰或变化时，用 `aix_goal` 上报当前目标。"没有任何声明时，适配层用"初始请求 + 最近一条发言"复合回退。证据工具也直接接受 `goal` 入参——知道就传。
 - **回执在哪**：`.claude/aixdecision/receipts/<session_id>/*.json`，含 outcome（continue/advisory/deny）与模型判定；单次 token 用量在 `result.usage`，决策服务启用 `AIXDECISION_USAGE_LOG`（值为日志文件路径）后还会追加服务端用量日志。
 - **交付门禁用法**（如接了）：先 `aix_verify_handoff`（传验收条件字符串数组 + 实际 Git `current_revision` + 形如 `{ check, revision, exit_code }` 的当前版本回执，检查名唯一且 `exit_code: 0`）拿 `verification_ref`，再把它原样传入 `aix_handoff`；证据不足、版本不符或引用重复使用都会被 deny——同一引用最多放行一次。
