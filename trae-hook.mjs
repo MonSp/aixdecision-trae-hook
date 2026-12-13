@@ -45,8 +45,9 @@ const { statePath, writeOnce } = await import(pathToFileURL(join(runtimeDir, "ha
 
 // Machine-specific endpoint settings live in config.json next to this file
 // (written by install.ps1); environment variables take precedence.
+// BOM-tolerant: PowerShell 5.1 writes UTF-8 with BOM, which JSON.parse rejects.
 const config = existsSync(join(here, "config.json"))
-  ? JSON.parse(await readFile(join(here, "config.json"), "utf8"))
+  ? JSON.parse((await readFile(join(here, "config.json"), "utf8")).replace(/^\uFEFF/, ""))
   : {};
 const DECISION_URL = process.env.AIXDECISION_URL ?? config.url ?? "http://127.0.0.1:8090/v1/decisions";
 const API_KEY = process.env.AIXDECISION_API_KEY ?? config.apiKey ?? "";
@@ -421,6 +422,19 @@ async function main() {
 
   if (event !== "PreToolUse" && event !== "PostToolUse") return;
 
+  // TRAE 对同一次调用会派发两次钩子：matcher 同时按 tool_name 与 llm_tool_name 匹配
+  // （如 RunCommand 的 llm 名是 Shell，"RunCommand"/"Shell" 两个条目都命中）。按
+  // (call, event) 抢占去重，只处理第一次；抢占写失败时照常处理（宁重复不漏）。
+  if (input.tool_use_id) {
+    const claimDir = join(transcriptsDir, "dispatches");
+    try {
+      await mkdir(claimDir, { recursive: true });
+      await writeFile(join(claimDir, input.tool_use_id + "." + event + ".done"), "1", { flag: "wx" });
+    } catch (error) {
+      if (error?.code === "EEXIST") return;
+    }
+  }
+
   const rawProject = process.env.CLAUDE_PROJECT_DIR ?? input.cwd ?? process.cwd();
   // statePath 严格比较 realpath(path) === path；Windows 下盘符大小写不一致会让回执写入抛错。
   const project = await realpath(rawProject).catch(() => rawProject);
@@ -428,7 +442,7 @@ async function main() {
   // without them no tool is bound and no decision runs.
   const projectBindings = join(project, ".claude", "aixdecision", "bindings.json");
   const configText = existsSync(projectBindings)
-    ? await readFile(projectBindings, "utf8")
+    ? (await readFile(projectBindings, "utf8")).replace(/^\uFEFF/, "")
     : EMPTY_BINDINGS;
   let bindings = [];
   try { bindings = JSON.parse(configText).bindings ?? []; } catch { /* 无效项目配置：不绑定任何工具 */ }
@@ -439,10 +453,10 @@ async function main() {
 
   const rawTool = String(input.tool_name ?? "");
   const match = resolveBinding(input, bindings);
-  // 诊断：记录 TRAE 实际传入的工具名，便于发现命名差异（RunCommand / DeferExecuteTool 等）。
+  // 诊断：记录 TRAE 实际传入的工具名（含 llm_tool_name 别名），便于发现命名差异。
   await appendFile(join(transcriptsDir, "tool-names.log"),
     JSON.stringify({ at: new Date().toISOString(), hook: event, call: input.tool_use_id ?? null,
-      tool: rawTool, matched: match?.binding.tool ?? null,
+      tool: rawTool, llm: input.llm_tool_name ?? null, matched: match?.binding.tool ?? null,
       inputKeys: Object.keys(input.tool_input ?? {}).slice(0, 12) }) + "\n")
     .catch(() => {});
   if (match) input.tool_name = match.bound ? match.binding.tool : match.binding.verificationTool;

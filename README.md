@@ -10,10 +10,10 @@ This repository is the **TRAE client side only**. The aiXdecision decision servi
 
 | Path | What it is |
 | --- | --- |
-| `trae-hook.mjs` | TRAE adapter: session env injection, `Decision goal:` recording, tool-name normalization (`RunCommand`/`Exec` → `Shell`, `mcp__<server>__<tool>` suffix matching), host evidence synthesis for built-in tools, per-session runtime dispatch |
+| `trae-hook.mjs` | TRAE adapter: session env injection, goal capture (agent `aix_goal` reports and `Decision goal:` lines), tool-name normalization (`RunCommand`/`Exec` → `Shell`, `mcp__<server>__<tool>` suffix matching), host evidence synthesis for built-in tools, per-session runtime dispatch |
 | `runtime/` | The aiXdecision hook runtime (evidence envelopes, worktree identity, receipts, one-time handoff gate) |
-| `mcp/aix-evidence-server.mjs` | Stdio MCP evidence server: `aix_navigate` / `aix_behavior` / `aix_test_rule` / `aix_retention` / `aix_tool_choice` / `aix_verify_handoff` / `aix_handoff` |
-| `install.ps1` | Windows installer: copies the runtime, merges `hooks.json` and the sandbox write permissions |
+| `mcp/aix-evidence-server.mjs` | Stdio MCP evidence server: `aix_goal` / `aix_navigate` / `aix_behavior` / `aix_test_rule` / `aix_retention` / `aix_tool_choice` / `aix_verify_handoff` / `aix_handoff` |
+| `install.ps1` | Windows installer: copies the runtime into every TRAE data dir, merges `hooks.json`, writes BOM-free JSON, grants sandbox write permissions |
 | `skills/aixdecision-trae-setup/` | Skill that writes the per-project binding configuration and verifies the chain |
 
 ## Requirements
@@ -30,7 +30,7 @@ cd aixdecision-trae-hook
 .\install.ps1 -ServiceUrl http://<decision-host>:8090/v1/decisions -ApiKey <key>
 ```
 
-The installer copies `trae-hook.mjs`, `runtime/` and `mcp/` into the TRAE data dir (`~\.trae-cn\aixdecision`), merges the hook entries into `hooks.json`, merges sandbox `readWrite` permissions, and writes `config.json` (never published — see `.gitignore`).
+The installer copies `trae-hook.mjs`, `runtime/` and `mcp/` into each TRAE data dir (`~\.trae-cn\aixdecision`, `~\.trae\aixdecision` — both when both editions are present; override with `-DataDir`), merges the hook entries into `hooks.json` (hook commands use node's absolute path and the `&` call operator, which the sandbox requires), grants sandbox write permissions for the install dir and `-ProjectDir` paths (default: current directory), and writes `config.json` (never published — see `.gitignore`). JSON is written without a BOM — PowerShell 5.1's `Set-Content -Encoding UTF8` would break TRAE's and Node's JSON parsing. Pass `-SkipSandboxConfig` to leave `sandbox.json` untouched.
 
 Then register the evidence MCP server in TRAE (Settings → MCP), using the path printed by the installer:
 
@@ -55,11 +55,20 @@ Only the delivery gate blocks execution, and each `verification_ref` passes at m
 
 ## How it works
 
-- **goal**: the adapter records the first line of every user message as a `Decision goal:` marker row; the most recent one is the decision goal.
+- **goal**: goals emerge over turns — the agent reports the current task goal through the MCP `aix_goal` tool (and can pass `goal` directly on evidence tools); the most recent declaration — the agent's report or an explicit `Decision goal:` line in a user message — is the decision goal. With no declaration the adapter falls back to a composite of the session's initial request and its most recent message.
 - **receipts**: one JSON per decision under `<project>\.claude\aixdecision\receipts\<session>\`, with the outcome (`continue`/`advisory`/`deny`/`fail-open`) and the model result; per-call token usage is in `result.usage`.
 - **deterministic skips are silent by design**: fewer than two search candidates or output below `minOutputChars` never calls the model.
 - **fail-open**: the read gate never bricks reads; every adapter or model failure falls back to normal execution (the delivery gate is the exception — it denies).
-- **diagnostics**: `<install>\transcripts\tool-names.log` logs every hook dispatch with the host's actual tool name, the binding matched, and the `tool_input` shape.
+- **diagnostics**: `<install>\transcripts\tool-names.log` logs every hook dispatch with the host's actual tool name, the LLM-facing name, the binding matched, and the `tool_input` shape.
+
+## Troubleshooting
+
+- **Hooks not firing at all**: enable them in TRAE (Settings → Hooks; `global_hooks_enabled` is off by default). `hooks.json` is hot-reloaded — edits take effect without a restart.
+- **Hook dispatch log**: `%APPDATA%\Trae\logs\<timestamp>\Modular\agent-hooks.log` (Trae CN: `%APPDATA%\Trae CN\logs\...`) shows every dispatch with Event, Command, stdin, stderr and Exit Code. TRAE runs hooks with `ExecEnv: Sandbox`, where `node` may not be on `PATH` and quoted paths need the `&` call operator — the installer writes the command accordingly.
+- **Sandbox blocks hook writes** (`Not allow operate files: ...\transcripts\...`): the hook writes transcripts and receipts — grant write access to the install dir and each wired project's `.claude\aixdecision` in `sandbox.json` (Settings → Sessions → custom sandbox config) and/or `permission\global.json` (`resourceAuthorization.filesystem.readWrite`). The installer merges both; re-run it with `-ProjectDir` after wiring new projects.
+- **`Unexpected token` when parsing `config.json`**: it must be UTF-8 **without** BOM (the installer writes it correctly; don't re-save it with PowerShell 5.1 `Set-Content -Encoding UTF8`).
+- **MCP tools "only record evidence"**: by design — `aix_navigate` etc. return the evidence envelope; `suggest_file`/`rank_retention` feedback is injected by the PostToolUse hook after the decision service answers. Check the receipts to confirm the decision ran.
+- **Two log lines per tool call**: TRAE matches the hook matcher against both `tool_name` and `llm_tool_name` (e.g. `RunCommand`/`Shell`), so one call dispatches twice; the adapter dedupes per `(call, event)` and processes only the first.
 
 ## Configuration
 
@@ -85,10 +94,10 @@ Apache-2.0. The `runtime/` directory contains the aiXdecision hook runtime by [a
 
 | 路径 | 说明 |
 | --- | --- |
-| `trae-hook.mjs` | TRAE 适配器：会话环境注入、`Decision goal:` 记录、工具名归一（`RunCommand`/`Exec` → `Shell`，`mcp__<server>__<tool>` 后缀匹配）、内置工具的宿主证据合成、按会话分派运行时 |
+| `trae-hook.mjs` | TRAE 适配器：会话环境注入、goal 捕获（agent `aix_goal` 上报与 `Decision goal:` 行）、工具名归一（`RunCommand`/`Exec` → `Shell`，`mcp__<server>__<tool>` 后缀匹配）、内置工具的宿主证据合成、按会话分派运行时 |
 | `runtime/` | aiXdecision hook 运行时（证据信封、工作树身份、回执、一次性交付门禁） |
-| `mcp/aix-evidence-server.mjs` | stdio MCP 证据服务器：`aix_navigate` / `aix_behavior` / `aix_test_rule` / `aix_retention` / `aix_tool_choice` / `aix_verify_handoff` / `aix_handoff` |
-| `install.ps1` | Windows 安装脚本：复制运行时、合并 `hooks.json` 与沙箱写权限 |
+| `mcp/aix-evidence-server.mjs` | stdio MCP 证据服务器：`aix_goal` / `aix_navigate` / `aix_behavior` / `aix_test_rule` / `aix_retention` / `aix_tool_choice` / `aix_verify_handoff` / `aix_handoff` |
+| `install.ps1` | Windows 安装脚本：复制运行时到每个 TRAE 数据目录、合并 `hooks.json`、无 BOM 写 JSON、放行沙箱写权限 |
 | `skills/aixdecision-trae-setup/` | 项目接线 skill：写项目级绑定配置并验证链路 |
 
 ## 前置条件
@@ -105,7 +114,7 @@ cd aixdecision-trae-hook
 .\install.ps1 -ServiceUrl http://<决策服务主机>:8090/v1/decisions -ApiKey <key>
 ```
 
-安装脚本把 `trae-hook.mjs`、`runtime/`、`mcp/` 复制到 TRAE 数据目录（`~\.trae-cn\aixdecision`），合并 `hooks.json` 钩子条目与沙箱 `readWrite` 权限，并写入 `config.json`（本地配置，不入库，见 `.gitignore`）。
+安装脚本把 `trae-hook.mjs`、`runtime/`、`mcp/` 复制到每个 TRAE 数据目录（`~\.trae-cn\aixdecision`、`~\.trae\aixdecision`——两个版本并存时装两处，`-DataDir` 可显式指定），合并 `hooks.json` 钩子条目（钩子命令用 node 绝对路径 + `&` 调用运算符，沙箱必需），放行安装目录与 `-ProjectDir` 路径（默认当前目录）的沙箱写权限，并写入 `config.json`（本地配置，不入库，见 `.gitignore`）。JSON 一律无 BOM 写入——PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会破坏 TRAE 与 Node 的 JSON 解析。`-SkipSandboxConfig` 可跳过 `sandbox.json`。
 
 然后在 TRAE（设置 → MCP）注册证据服务器，路径用安装脚本打印的那行：
 
@@ -130,11 +139,20 @@ cd aixdecision-trae-hook
 
 ## 运行机制
 
-- **goal**：适配层把每条用户消息的第一行记为 `Decision goal:` 标记行，最近一条是本次决策目标。
+- **goal**：目标随对话逐渐梳理——agent 通过 MCP `aix_goal` 上报当前任务目标（证据工具也直接接受 `goal` 入参）；最近一次声明（agent 上报或用户消息里的 `Decision goal:` 行）是本次决策目标。没有任何声明时，适配层用"初始请求 + 最近一条发言"复合回退。
 - **回执**：每次决策一条 JSON，落在 `<项目>\.claude\aixdecision\receipts\<会话>\`，含 outcome（`continue`/`advisory`/`deny`/`fail-open`）与模型判定；单次 token 用量在 `result.usage`。
 - **确定性跳过是设计如此**：检索候选 <2 或输出低于 `minOutputChars` 时不会调用模型。
 - **fail-open**：读门禁永不堵死读取，适配器或模型失败一律回退正常执行（交付门禁除外——它 deny）。
-- **排查**：`<安装目录>\transcripts\tool-names.log` 记录每次钩子派发的宿主实际工具名、命中的绑定和 `tool_input` 形状。
+- **排查**：`<安装目录>\transcripts\tool-names.log` 记录每次钩子派发的宿主实际工具名、LLM 名、命中的绑定和 `tool_input` 形状。
+
+## 排障
+
+- **钩子完全不触发**：在 TRAE 设置 → Hooks 打开开关（`global_hooks_enabled` 默认关闭）。`hooks.json` 改完即热加载，无需重启。
+- **钩子派发日志**：`%APPDATA%\Trae\logs\<时间戳>\Modular\agent-hooks.log`（Trae CN：`%APPDATA%\Trae CN\logs\...`），逐次记录 Event、Command、stdin、stderr、Exit Code。TRAE 以 `ExecEnv: Sandbox` 执行钩子——沙箱 PATH 里可能没有 `node`，引号路径必须配 `&` 调用运算符，安装脚本生成的命令已按此处理。
+- **沙箱拦截写盘**（`Not allow operate files: ...\transcripts\...`）：钩子要写 transcripts 与回执——在 `sandbox.json`（设置 → 会话 → 自定义沙箱配置）和/或 `permission\global.json`（`resourceAuthorization.filesystem.readWrite`）放行安装目录与各项目的 `.claude\aixdecision`。安装脚本两处都会合并；新接线项目后可用 `-ProjectDir` 重跑。
+- **`config.json` 报 `Unexpected token`**：必须是 UTF-8 **无 BOM**（安装脚本写入正确；别用 PowerShell 5.1 的 `Set-Content -Encoding UTF8` 重新保存）。
+- **MCP 工具"只留痕不建议"**：设计如此——`aix_navigate` 等只返回证据信封，`suggest_file`/`rank_retention` 建议由 PostToolUse 钩子调决策服务后注入工具反馈。可查回执确认决策已执行。
+- **一次工具调用记两条日志**：TRAE 的 matcher 同时按 `tool_name` 与 `llm_tool_name` 匹配（如 `RunCommand`/`Shell`），一次调用派发两次钩子；适配层按 `(call, event)` 去重，只处理第一次。
 
 ## 配置
 
