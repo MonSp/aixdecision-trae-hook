@@ -122,7 +122,8 @@ async function writeState(sessionId, state) {
 // ① 最近一次目标声明生效——agent 通过 MCP `aix_goal` 上报（hook 侧捕获进会话状态），
 //   或用户在消息里写显式 `Decision goal:` 行；谁更新谁生效（目标随对话逐渐澄清）。
 // ② 无任何声明时的复合回退——初始请求 + 最近一条发言（起点与当前焦点都在）。
-async function transcriptGoal(sessionId) {
+// 返回 { goal, source }，source ∈ agent | marker | composite。
+async function goalAndSource(sessionId) {
   let marker = null;
   try {
     const data = (await readFile(join(transcriptsDir, sessionId + ".jsonl"), "utf8")).slice(-256 * 1024);
@@ -147,8 +148,38 @@ async function transcriptGoal(sessionId) {
     : null;
   // 同时存在时取更新的一条；时间戳缺失的历史行视为最早。
   const declared = [marker, agent].filter(Boolean).sort((a, b) => b.at - a.at)[0];
-  if (declared) return declared.value;
-  return compositeGoal(state.firstLine, state.lastLine);
+  if (declared) return { goal: declared.value, source: declared === agent ? "agent" : "marker" };
+  return { goal: compositeGoal(state.firstLine, state.lastLine), source: "composite" };
+}
+
+const transcriptGoal = async sessionId => (await goalAndSource(sessionId)).goal;
+
+// 目标提示：目标不是 agent 自己上报时，借决策反馈请它用 aix_goal 上报思考总结出的
+// 目标。每轮用户发言最多一次、每会话最多 5 次——不理会就不再唠叨。
+const GOAL_NUDGE = "aiXdecision goal 提示: 请调用 aix_goal（需注册 aix-evidence MCP）上报你思考总结出的当前任务目标；目标变化时再报一次，之后的建议都以它为准。";
+
+async function goalNudge(sessionId, source) {
+  if (source === "agent") return null;
+  const state = await readState(sessionId);
+  const turn = state.promptCount ?? 0;
+  if (state.goalNudgedFor === turn || (state.goalNudgeCount ?? 0) >= 5) return null;
+  await writeState(sessionId, {
+    ...state, goalNudgedFor: turn, goalNudgeCount: (state.goalNudgeCount ?? 0) + 1,
+  }).catch(() => {});
+  return GOAL_NUDGE;
+}
+
+// 把提示并进上游反馈的 additionalContext；其它输出形态（如失败信封）不动。
+function appendNudge(stdout, nudge) {
+  try {
+    const out = JSON.parse(stdout.trim());
+    const hook = out?.hookSpecificOutput;
+    if (hook && typeof hook === "object") {
+      hook.additionalContext = hook.additionalContext ? hook.additionalContext + "\n" + nudge : nudge;
+      return JSON.stringify(out) + "\n";
+    }
+  } catch { /* 不是单条 JSON 反馈，原样透传 */ }
+  return stdout;
 }
 
 function compositeGoal(first, last) {
@@ -231,7 +262,7 @@ async function readGate(input, binding, project) {
     await writeState(input.session_id, { ...state, reads: [...(state.reads ?? []), requested].slice(-50) }).catch(() => {});
     return null;
   }
-  const goal = await transcriptGoal(input.session_id);
+  const { goal, source } = await goalAndSource(input.session_id);
   if (!goal) return null;
   const evidence = {
     goal,
@@ -263,12 +294,13 @@ async function readGate(input, binding, project) {
     ? candidates.filter(item => !sameFile(item.path, requested))
     : candidates;
   await writeState(input.session_id, { ...state, reads, candidates: next }).catch(() => {});
-  if (approved || result.status !== "decided") return null;
+  const nudge = await goalNudge(input.session_id, source);
+  if (approved || result.status !== "decided") return nudge ? advisoryOutput(nudge) : null;
   const suggestion = `aiXdecision 代码导航: 检索候选中最直接的下一项读取是 ${result.value}（当前请求: ${requested}）。`;
-  if (blocking) {
-    return denyOutput(suggestion + "请先读取建议文件；如确需读取其它文件，可用 Grep 重新检索刷新候选后重试。");
-  }
-  return advisoryOutput(suggestion + "建议优先读取该文件；如确需读取其它文件可继续。");
+  const text = suggestion + (blocking
+    ? "请先读取建议文件；如确需读取其它文件，可用 Grep 重新检索刷新候选后重试。"
+    : "建议优先读取该文件；如确需读取其它文件可继续。") + (nudge ? "\n" + nudge : "");
+  return blocking ? denyOutput(text) : advisoryOutput(text);
 }
 
 async function handleBuiltin(input, binding, project, configText) {
@@ -416,6 +448,7 @@ async function main() {
       ...state,
       firstLine: state.firstLine ?? firstLine,
       lastLine: firstLine,
+      promptCount: (state.promptCount ?? 0) + 1,
     }).catch(() => {});
     return;
   }
@@ -496,7 +529,16 @@ async function main() {
   if (!builtin && match && event === "PostToolUse") await withGoal(input);
   const run = builtin ? await handleBuiltin(input, builtin, project, configText)
     : match ? await delegate(input, configText) : null;
-  if (run?.stdout?.trim()) process.stdout.write(run.stdout);
+  if (run?.stdout?.trim()) {
+    let stdout = run.stdout;
+    // Post 反馈里附 goal 提示（目标非 agent 上报时；每轮一次，goalNudge 内部限频）。
+    if (event === "PostToolUse") {
+      const { source } = await goalAndSource(input.session_id).catch(() => ({ source: "composite" }));
+      const nudge = await goalNudge(input.session_id, source).catch(() => null);
+      if (nudge) stdout = appendNudge(stdout, nudge);
+    }
+    process.stdout.write(stdout);
+  }
   process.exitCode = run?.code ?? 0;
 }
 

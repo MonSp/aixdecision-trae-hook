@@ -55,7 +55,7 @@ Only the delivery gate blocks execution, and each `verification_ref` passes at m
 
 ## How it works
 
-- **goal**: goals emerge over turns — the agent reports the current task goal through the MCP `aix_goal` tool (and can pass `goal` directly on evidence tools); the most recent declaration — the agent's report or an explicit `Decision goal:` line in a user message — is the decision goal. With no declaration the adapter falls back to a composite of the session's initial request and its most recent message.
+- **goal**: goals emerge over turns — the agent reports the current task goal through the MCP `aix_goal` tool (and can pass `goal` directly on evidence tools); the most recent declaration — the agent's report or an explicit `Decision goal:` line in a user message — is the decision goal. Until the agent reports, decision feedback nudges it (once per user turn, five per session) to call `aix_goal` with the goal it has synthesized. With no declaration at all the adapter falls back to a composite of the session's initial request and its most recent message.
 - **receipts**: one JSON per decision under `<project>\.claude\aixdecision\receipts\<session>\`, with the outcome (`continue`/`advisory`/`deny`/`fail-open`) and the model result; per-call token usage is in `result.usage`.
 - **deterministic skips are silent by design**: fewer than two search candidates or output below `minOutputChars` never calls the model.
 - **fail-open**: the read gate never bricks reads; every adapter or model failure falls back to normal execution (the delivery gate is the exception — it denies).
@@ -139,7 +139,7 @@ cd aixdecision-trae-hook
 
 ## 运行机制
 
-- **goal**：目标随对话逐渐梳理——agent 通过 MCP `aix_goal` 上报当前任务目标（证据工具也直接接受 `goal` 入参）；最近一次声明（agent 上报或用户消息里的 `Decision goal:` 行）是本次决策目标。没有任何声明时，适配层用"初始请求 + 最近一条发言"复合回退。
+- **goal**：目标随对话逐渐梳理——agent 通过 MCP `aix_goal` 上报当前任务目标（证据工具也直接接受 `goal` 入参）；最近一次声明（agent 上报或用户消息里的 `Decision goal:` 行）是本次决策目标。agent 未上报前，决策反馈会提示它交出思考总结出的目标（每轮一次、每会话最多 5 次）；完全没有声明时，适配层用"初始请求 + 最近一条发言"复合回退。
 - **回执**：每次决策一条 JSON，落在 `<项目>\.claude\aixdecision\receipts\<会话>\`，含 outcome（`continue`/`advisory`/`deny`/`fail-open`）与模型判定；单次 token 用量在 `result.usage`。
 - **确定性跳过是设计如此**：检索候选 <2 或输出低于 `minOutputChars` 时不会调用模型。
 - **fail-open**：读门禁永不堵死读取，适配器或模型失败一律回退正常执行（交付门禁除外——它 deny）。
