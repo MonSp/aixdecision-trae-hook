@@ -81,29 +81,66 @@ const pathLike = value => /[\\/]/.test(value) || /^[^\s:]+\.[A-Za-z0-9_]+$/.test
 const barePath = value => value.length < 260 &&
   /^(?:[A-Za-z]:[\\/])?[^:*?"<>|]+$/.test(value) && pathLike(value);
 
-function parseSearchCandidates(text) {
+// tool-names.log 的 tool_response 采样（AIXDECISION_RESP_LOG 开启），截断防爆日志。
+function respSample(value) {
+  if (value == null) return null;
+  try { return JSON.stringify(value).slice(0, 2000) ?? null; } catch { return null; }
+}
+
+// 真实 tool_response 有两种形状会让纯文本解析拿到 0 候选（issue #1）：
+//   1. files_with_matches：路径在结构化 results[].file_path，content 只是摘要；
+//   2. 单文件 content 搜索：命中行是"行号:文本"（无路径），results 为空，文件只在
+//      tool_input.path。两条路都补过后仍无候选才真正跳过。
+function parseSearchCandidates(text, toolResponse, toolInput) {
   const seen = new Set();
   const candidates = [];
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
-    if (!line) continue;
-    let path = null;
-    let description = "";
-    const hit = line.match(/^(.+?):(\d+):(.*)$/);
-    if (hit && pathLike(hit[1])) {
-      path = hit[1].trim();
-      description = hit[3].trim().slice(0, 100);
-    } else if (barePath(line)) {
-      path = line;
-      description = (line.split(/[\\/]/).filter(Boolean).pop() ?? "").slice(0, 100);
-    }
-    if (!path) continue;
+  const add = (value, description) => {
+    const path = String(value ?? "").trim();
+    if (!path) return;
     const key = normalizePath(path);
-    if (seen.has(key)) continue;
+    if (seen.has(key)) return;
     seen.add(key);
     // routes.json 的候选规范：search_hits 条目为 { path, symbol }
-    candidates.push({ path, symbol: description });
+    candidates.push({ path, symbol: String(description ?? "").trim().slice(0, 100) });
+  };
+  // ① 结构化 results：条目取 file_path ?? path ?? file（也兼容纯字符串行）
+  const structured = toolResponse && typeof toolResponse === "object" && !Array.isArray(toolResponse)
+    && Array.isArray(toolResponse.results) ? toolResponse.results : [];
+  for (const row of structured) {
+    const path = typeof row === "string" ? row : row?.file_path ?? row?.path ?? row?.file;
+    if (typeof path === "string" && path.trim()) {
+      const symbol = typeof row === "string" ? null : row?.symbol ?? row?.description;
+      add(path, symbol ?? (path.split(/[\\/]/).filter(Boolean).pop() ?? ""));
+    }
     if (candidates.length >= 40) break;
+  }
+  // ② 纯文本行（path:line:text 或裸路径）——结构化 results 缺失时的回退
+  if (!candidates.length) {
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (!line) continue;
+      let path = null;
+      let description = "";
+      const hit = line.match(/^(.+?):(\d+):(.*)$/);
+      if (hit && pathLike(hit[1])) {
+        path = hit[1].trim();
+        description = hit[3].trim();
+      } else if (barePath(line)) {
+        path = line;
+        description = line.split(/[\\/]/).filter(Boolean).pop() ?? "";
+      }
+      if (!path) continue;
+      add(path, description);
+      if (candidates.length >= 40) break;
+    }
+  }
+  // ③ content 模式且 match_lines > 0 仍无候选：单文件命中，文件在 tool_response/tool_input
+  if (!candidates.length && toolResponse?.output_mode === "content"
+    && Number(toolResponse?.match_lines ?? 0) > 0) {
+    const single = toolResponse?.file_path ?? toolInput?.path ?? toolInput?.file_path;
+    if (typeof single === "string" && single.trim()) {
+      add(single, single.split(/[\\/]/).filter(Boolean).pop() ?? "");
+    }
   }
   return candidates;
 }
@@ -315,7 +352,7 @@ async function handleBuiltin(input, binding, project, configText) {
   const text = responseText(input.tool_response);
   const goal = await transcriptGoal(input.session_id);
   if (binding.synth === "search") {
-    const candidates = parseSearchCandidates(text);
+    const candidates = parseSearchCandidates(text, input.tool_response, input.tool_input);
     const state = await readState(input.session_id);
     if (candidates.length) await writeState(input.session_id, { ...state, candidates }).catch(() => {});
     if (candidates.length < 2 || !delegateable || !goal) return null; // 候选不足/非 git 项目/无目标，静默跳过
@@ -487,10 +524,13 @@ async function main() {
   const rawTool = String(input.tool_name ?? "");
   const match = resolveBinding(input, bindings);
   // 诊断：记录 TRAE 实际传入的工具名（含 llm_tool_name 别名），便于发现命名差异。
+  // AIXDECISION_RESP_LOG 开启时附带截断的 tool_response 采样（resp 字段），排查候选
+  // 解析问题可直接看到宿主响应的真实形状。
   await appendFile(join(transcriptsDir, "tool-names.log"),
     JSON.stringify({ at: new Date().toISOString(), hook: event, call: input.tool_use_id ?? null,
       tool: rawTool, llm: input.llm_tool_name ?? null, matched: match?.binding.tool ?? null,
-      inputKeys: Object.keys(input.tool_input ?? {}).slice(0, 12) }) + "\n")
+      inputKeys: Object.keys(input.tool_input ?? {}).slice(0, 12),
+      ...(process.env.AIXDECISION_RESP_LOG ? { resp: respSample(input.tool_response) } : {}) }) + "\n")
     .catch(() => {});
   if (match) input.tool_name = match.bound ? match.binding.tool : match.binding.verificationTool;
   // TRAE 把 MCP 工具参数包在 tool_input.args（实测）或 params/arguments 下；上游门禁

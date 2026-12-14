@@ -57,9 +57,9 @@ Only the delivery gate blocks execution, and each `verification_ref` passes at m
 
 - **goal**: goals emerge over turns — the agent reports the current task goal through the MCP `aix_goal` tool (and can pass `goal` directly on evidence tools); the most recent declaration — the agent's report or an explicit `Decision goal:` line in a user message — is the decision goal. Until the agent reports, decision feedback nudges it (once per user turn, five per session) to call `aix_goal` with the goal it has synthesized. With no declaration at all the adapter falls back to a composite of the session's initial request and its most recent message.
 - **receipts**: one JSON per decision under `<project>\.claude\aixdecision\receipts\<session>\`, with the outcome (`continue`/`advisory`/`deny`/`fail-open`) and the model result; per-call token usage is in `result.usage`.
-- **deterministic skips are silent by design**: fewer than two search candidates or output below `minOutputChars` never calls the model.
+- **deterministic skips are silent by design**: the candidate unit is a **file** — only cross-file searches (hits in ≥2 files) trigger navigation; fewer than two candidate files or output below `minOutputChars` never calls the model. Hits shown in the tool output with no suggestion usually mean a single-file search, not a rejected decision.
 - **fail-open**: the read gate never bricks reads; every adapter or model failure falls back to normal execution (the delivery gate is the exception — it denies).
-- **diagnostics**: `<install>\transcripts\tool-names.log` logs every hook dispatch with the host's actual tool name, the LLM-facing name, the binding matched, and the `tool_input` shape.
+- **diagnostics**: `<install>\transcripts\tool-names.log` logs every hook dispatch with the host's actual tool name, the LLM-facing name, the binding matched, and the `tool_input` shape. Set `AIXDECISION_RESP_LOG=1` to also log a truncated `tool_response` sample (`resp` field) — handy for inspecting how host responses are parsed into candidates.
 
 ## Troubleshooting
 
@@ -68,11 +68,12 @@ Only the delivery gate blocks execution, and each `verification_ref` passes at m
 - **Sandbox blocks hook writes** (`Not allow operate files: ...\transcripts\...`): the hook writes transcripts and receipts — grant write access to the install dir and each wired project's `.claude\aixdecision` in `sandbox.json` (Settings → Sessions → custom sandbox config) and/or `permission\global.json` (`resourceAuthorization.filesystem.readWrite`). The installer merges both; re-run it with `-ProjectDir` after wiring new projects.
 - **`Unexpected token` when parsing `config.json`**: it must be UTF-8 **without** BOM (the installer writes it correctly; don't re-save it with PowerShell 5.1 `Set-Content -Encoding UTF8`).
 - **MCP tools "only record evidence"**: by design — `aix_navigate` etc. return the evidence envelope; `suggest_file`/`rank_retention` feedback is injected by the PostToolUse hook after the decision service answers. Check the receipts to confirm the decision ran.
+- **Search shows hits but no `suggest_file`**: navigation runs on cross-file searches only — the candidate unit is a file. A single-file `content` search (hit lines like `32:text`, no path) yields one candidate and stays silent by design. If candidate parsing looks wrong, set `AIXDECISION_RESP_LOG=1` and check the `resp` sample in `transcripts\tool-names.log`.
 - **Two log lines per tool call**: TRAE matches the hook matcher against both `tool_name` and `llm_tool_name` (e.g. `RunCommand`/`Shell`), so one call dispatches twice; the adapter dedupes per `(call, event)` and processes only the first.
 
 ## Configuration
 
-`config.json` next to `trae-hook.mjs` holds `url` (the `/v1/decisions` endpoint) and `apiKey`, written by the installer. Environment variables take precedence: `AIXDECISION_URL`, `AIXDECISION_API_KEY`, `AIXDECISION_TIMEOUT_MS` (decision timeout, default 20000 ms).
+`config.json` next to `trae-hook.mjs` holds `url` (the `/v1/decisions` endpoint) and `apiKey`, written by the installer. Environment variables take precedence: `AIXDECISION_URL`, `AIXDECISION_API_KEY`, `AIXDECISION_TIMEOUT_MS` (decision timeout, default 20000 ms), `AIXDECISION_RESP_LOG` (set to `1` to log a truncated `tool_response` sample per dispatch).
 
 ## Uninstall
 
@@ -141,9 +142,9 @@ cd aixdecision-trae-hook
 
 - **goal**：目标随对话逐渐梳理——agent 通过 MCP `aix_goal` 上报当前任务目标（证据工具也直接接受 `goal` 入参）；最近一次声明（agent 上报或用户消息里的 `Decision goal:` 行）是本次决策目标。agent 未上报前，决策反馈会提示它交出思考总结出的目标（每轮一次、每会话最多 5 次）；完全没有声明时，适配层用"初始请求 + 最近一条发言"复合回退。
 - **回执**：每次决策一条 JSON，落在 `<项目>\.claude\aixdecision\receipts\<会话>\`，含 outcome（`continue`/`advisory`/`deny`/`fail-open`）与模型判定；单次 token 用量在 `result.usage`。
-- **确定性跳过是设计如此**：检索候选 <2 或输出低于 `minOutputChars` 时不会调用模型。
+- **确定性跳过是设计如此**：候选单位是**文件**——只有命中分布在 ≥2 个文件的跨文件检索才触发导航决策；候选文件 <2 或输出低于 `minOutputChars` 时不会调用模型。工具明明显示命中却没有建议，通常是单文件检索，不是决策服务否决。
 - **fail-open**：读门禁永不堵死读取，适配器或模型失败一律回退正常执行（交付门禁除外——它 deny）。
-- **排查**：`<安装目录>\transcripts\tool-names.log` 记录每次钩子派发的宿主实际工具名、LLM 名、命中的绑定和 `tool_input` 形状。
+- **排查**：`<安装目录>\transcripts\tool-names.log` 记录每次钩子派发的宿主实际工具名、LLM 名、命中的绑定和 `tool_input` 形状。设 `AIXDECISION_RESP_LOG=1` 会附带截断的 `tool_response` 采样（`resp` 字段），可直接核对宿主响应被解析成候选的形状。
 
 ## 排障
 
@@ -152,11 +153,12 @@ cd aixdecision-trae-hook
 - **沙箱拦截写盘**（`Not allow operate files: ...\transcripts\...`）：钩子要写 transcripts 与回执——在 `sandbox.json`（设置 → 会话 → 自定义沙箱配置）和/或 `permission\global.json`（`resourceAuthorization.filesystem.readWrite`）放行安装目录与各项目的 `.claude\aixdecision`。安装脚本两处都会合并；新接线项目后可用 `-ProjectDir` 重跑。
 - **`config.json` 报 `Unexpected token`**：必须是 UTF-8 **无 BOM**（安装脚本写入正确；别用 PowerShell 5.1 的 `Set-Content -Encoding UTF8` 重新保存）。
 - **MCP 工具"只留痕不建议"**：设计如此——`aix_navigate` 等只返回证据信封，`suggest_file`/`rank_retention` 建议由 PostToolUse 钩子调决策服务后注入工具反馈。可查回执确认决策已执行。
+- **检索有命中却无 `suggest_file`**：导航决策只对跨文件检索触发——候选单位是文件，单文件 `content` 检索（命中行是 `行号:文本` 无路径）只会补出 1 个候选，按 <2 静默。候选解析存疑时设 `AIXDECISION_RESP_LOG=1`，看 `transcripts\tool-names.log` 里的 `resp` 采样。
 - **一次工具调用记两条日志**：TRAE 的 matcher 同时按 `tool_name` 与 `llm_tool_name` 匹配（如 `RunCommand`/`Shell`），一次调用派发两次钩子；适配层按 `(call, event)` 去重，只处理第一次。
 
 ## 配置
 
-`trae-hook.mjs` 同目录的 `config.json` 存 `url`（`/v1/decisions` 端点）与 `apiKey`，安装脚本写入。环境变量优先：`AIXDECISION_URL`、`AIXDECISION_API_KEY`、`AIXDECISION_TIMEOUT_MS`（决策超时，默认 20000 毫秒）。
+`trae-hook.mjs` 同目录的 `config.json` 存 `url`（`/v1/decisions` 端点）与 `apiKey`，安装脚本写入。环境变量优先：`AIXDECISION_URL`、`AIXDECISION_API_KEY`、`AIXDECISION_TIMEOUT_MS`（决策超时，默认 20000 毫秒）、`AIXDECISION_RESP_LOG`（设为 `1` 时每次派发在 `tool-names.log` 附带截断的 `tool_response` 采样）。
 
 ## 卸载
 
