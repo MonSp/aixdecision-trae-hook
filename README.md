@@ -4,7 +4,7 @@ English | [简体中文](#中文)
 
 Wire aiXdecision's recurring software-engineering decisions into [TRAE](https://www.trae.cn/): a hook adapter plus an MCP evidence server that let the decision model choose the next file to read, rate output retention for context compaction, review test assertions, check concrete code behavior, pick the next read-only tool, and gate handoff on verified completion.
 
-This repository is the **TRAE client side only**. The aiXdecision decision service and model weights are deployed separately (model: [aiXcoder/aiXdecision-261115](https://huggingface.co/aiXcoder/aiXdecision-261115)); the hook only calls `POST <service>/v1/decisions`.
+This repository is the **TRAE client side only**. The aiXdecision decision service and model weights are deployed separately (service code with batching/NF4/Windows fixes: [MonSp/aiXdecision-4b](https://github.com/MonSp/aiXdecision-4b); model: [aiXcoder/aiXdecision-261115](https://huggingface.co/aiXcoder/aiXdecision-261115)); the hook only calls `POST <service>/v1/decisions`.
 
 ## Components
 
@@ -89,7 +89,7 @@ Apache-2.0. The `runtime/` directory contains the aiXdecision hook runtime by [a
 
 把 aiXdecision 的重复性软件工程决策接进 [TRAE](https://www.trae.cn/)：hook 适配器 + MCP 证据服务器，让决策模型帮你选下一个该读的文件、评估输出保留价值、审查测试断言、判断代码行为、挑选下一个只读工具，并在交付前做完成验证硬门禁。
 
-本仓库只是 **TRAE 客户端侧**。aiXdecision 决策服务与模型权重单独部署（模型：[aiXcoder/aiXdecision-261115](https://huggingface.co/aiXcoder/aiXdecision-261115)）；hook 只负责调用 `POST <服务>/v1/decisions`。
+本仓库只是 **TRAE 客户端侧**。aiXdecision 决策服务与模型权重单独部署（服务代码，含组批/NF4/Windows 修复：[MonSp/aiXdecision-4b](https://github.com/MonSp/aiXdecision-4b)；模型：[aiXcoder/aiXdecision-261115](https://huggingface.co/aiXcoder/aiXdecision-261115)）；hook 只负责调用 `POST <服务>/v1/decisions`。
 
 ## 组成
 
