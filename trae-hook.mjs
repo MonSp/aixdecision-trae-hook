@@ -155,11 +155,14 @@ async function writeState(sessionId, state) {
   await writeFile(stateFile(sessionId), JSON.stringify(state), { mode: 0o600 });
 }
 
-// 目标三级来源：
-// ① 最近一次目标声明生效——agent 通过 MCP `aix_goal` 上报（hook 侧捕获进会话状态），
-//   或用户在消息里写显式 `Decision goal:` 行；谁更新谁生效（目标随对话逐渐澄清）。
-// ② 无任何声明时的复合回退——初始请求 + 最近一条发言（起点与当前焦点都在）。
-// 返回 { goal, source }，source ∈ agent | marker | composite。
+// 目标双层：
+// ① 任务目标——最近一次声明生效：agent 通过 MCP `aix_goal`（scope=task）上报（hook 侧捕获
+//   进会话状态），或用户在消息里写显式 `Decision goal:` 行；谁更新谁生效（目标随对话逐渐
+//   澄清）。无任何声明时复合回退——初始请求 + 最近一条发言（起点与当前焦点都在）。
+// ② 当前步骤——agent 用 `aix_goal`（scope=step）上报的单步意图（如"找到 xxx 的实现"），
+//   不覆盖任务目标，随下一条用户发言失效。
+// 证据 goal 合成两层（"任务: X；当前步骤: Y"）：小工具请求（导航/读门禁）跟步骤走，
+// 输出保留/交付锚任务。返回 { goal, source }，source ∈ agent | marker | composite（任务目标的来源）。
 async function goalAndSource(sessionId) {
   let marker = null;
   try {
@@ -185,15 +188,18 @@ async function goalAndSource(sessionId) {
     : null;
   // 同时存在时取更新的一条；时间戳缺失的历史行视为最早。
   const declared = [marker, agent].filter(Boolean).sort((a, b) => b.at - a.at)[0];
-  if (declared) return { goal: declared.value, source: declared === agent ? "agent" : "marker" };
-  return { goal: compositeGoal(state.firstLine, state.lastLine), source: "composite" };
+  const source = declared ? (declared === agent ? "agent" : "marker") : "composite";
+  const task = declared ? declared.value : compositeGoal(state.firstLine, state.lastLine);
+  const step = state.stepGoal ? String(state.stepGoal).slice(0, 4096) : null;
+  const goal = step ? (task ? `任务: ${task}；当前步骤: ${step}` : `当前步骤: ${step}`) : task;
+  return { goal, source };
 }
 
 const transcriptGoal = async sessionId => (await goalAndSource(sessionId)).goal;
 
 // 目标提示：目标不是 agent 自己上报时，借决策反馈请它用 aix_goal 上报思考总结出的
 // 目标。每轮用户发言最多一次、每会话最多 5 次——不理会就不再唠叨。
-const GOAL_NUDGE = "aiXdecision goal 提示: 请调用 aix_goal（需注册 aix-evidence MCP）上报你思考总结出的当前任务目标；目标变化时再报一次，之后的建议都以它为准。";
+const GOAL_NUDGE = "aiXdecision goal 提示: 请调用 aix_goal（需注册 aix-evidence MCP）上报你思考总结出的当前任务目标（scope=task）；单步意图（如\"找到 xxx 的实现\"）用 scope=step 上报，任务或步骤变化时再报一次。";
 
 async function goalNudge(sessionId, source) {
   if (source === "agent") return null;
@@ -486,6 +492,8 @@ async function main() {
       firstLine: state.firstLine ?? firstLine,
       lastLine: firstLine,
       promptCount: (state.promptCount ?? 0) + 1,
+      // 新一轮发言使旧的单步意图失效（步骤随任务推进变化，残留会误导导航）。
+      stepGoal: null, stepGoalAt: null,
     }).catch(() => {});
     return;
   }
@@ -545,16 +553,20 @@ async function main() {
     if (Object.keys(inner).every(name => name in ti)) break;
     input.tool_input = { ...inner, ...ti };
   }
-  // agent 目标反馈：aix_goal 不是决策事件，只把 agent 在执行中上报的当前任务目标写进
-  // 会话状态（MCP 进程拿不到 session_id，hook 侧知道），后续决策链统一取最近一次声明。
+  // agent 目标反馈：aix_goal 不是决策事件，只把 agent 在执行中上报的目标写进会话状态
+  // （MCP 进程拿不到 session_id，hook 侧知道）。scope=task（默认）是任务目标；scope=step
+  // 是单步意图，单独记录、不覆盖任务目标，随下一条用户发言失效。
   if (/(^|__)aix_?goal$/i.test(rawTool)) {
     const goal = String(input.tool_input?.goal ?? input.tool_input?.args?.goal
       ?? input.tool_input?.params?.goal ?? "").trim();
+    const scope = String(input.tool_input?.scope ?? input.tool_input?.args?.scope
+      ?? input.tool_input?.params?.scope ?? "task").toLowerCase();
     if (goal && input.session_id) {
       const state = await readState(input.session_id);
-      await writeState(input.session_id, {
-        ...state, agentGoal: goal.slice(0, 4096), agentGoalAt: new Date().toISOString(),
-      }).catch(() => {});
+      await writeState(input.session_id, scope === "step"
+        ? { ...state, stepGoal: goal.slice(0, 4096), stepGoalAt: new Date().toISOString() }
+        : { ...state, agentGoal: goal.slice(0, 4096), agentGoalAt: new Date().toISOString() },
+      ).catch(() => {});
     }
     return;
   }

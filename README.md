@@ -55,7 +55,7 @@ Only the delivery gate blocks execution, and each `verification_ref` passes at m
 
 ## How it works
 
-- **goal**: goals emerge over turns — the agent reports the current task goal through the MCP `aix_goal` tool (and can pass `goal` directly on evidence tools); the most recent declaration — the agent's report or an explicit `Decision goal:` line in a user message — is the decision goal. Until the agent reports, decision feedback nudges it (once per user turn, five per session) to call `aix_goal` with the goal it has synthesized. With no declaration at all the adapter falls back to a composite of the session's initial request and its most recent message.
+- **goal (two levels)**: goals emerge over turns — the agent reports the **task goal** through the MCP `aix_goal` tool (`scope=task`, default) and the **current step intent** (e.g. "find the implementation of X") with `scope=step`. Step reports are tracked alongside the task goal (never overwriting it) and expire on the next user message. The most recent task declaration — the agent's report or an explicit `Decision goal:` line in a user message — is the task goal; with no declaration at all the adapter falls back to a composite of the session's initial request and its most recent message. Evidence goals are composed as `任务: …；当前步骤: …` so small tool calls follow the current step while output retention and handoff stay anchored to the task. Evidence tools also accept a per-call `goal` (highest priority). Until the agent reports, decision feedback nudges it (once per user turn, five per session) to call `aix_goal`.
 - **receipts**: one JSON per decision under `<project>\.claude\aixdecision\receipts\<session>\`, with the outcome (`continue`/`advisory`/`deny`/`fail-open`) and the model result; per-call token usage is in `result.usage`.
 - **deterministic skips are silent by design**: the candidate unit is a **file** — only cross-file searches (hits in ≥2 files) trigger navigation; fewer than two candidate files or output below `minOutputChars` never calls the model. Hits shown in the tool output with no suggestion usually mean a single-file search, not a rejected decision.
 - **fail-open**: the read gate never bricks reads; every adapter or model failure falls back to normal execution (the delivery gate is the exception — it denies).
@@ -140,7 +140,7 @@ cd aixdecision-trae-hook
 
 ## 运行机制
 
-- **goal**：目标随对话逐渐梳理——agent 通过 MCP `aix_goal` 上报当前任务目标（证据工具也直接接受 `goal` 入参）；最近一次声明（agent 上报或用户消息里的 `Decision goal:` 行）是本次决策目标。agent 未上报前，决策反馈会提示它交出思考总结出的目标（每轮一次、每会话最多 5 次）；完全没有声明时，适配层用"初始请求 + 最近一条发言"复合回退。
+- **goal（双层）**：目标随对话逐渐梳理——agent 通过 MCP `aix_goal` 上报**任务目标**（`scope=task`，默认）与**当前步骤意图**（`scope=step`，如"找到 xxx 的实现"）。步骤单独记录、不覆盖任务目标，随下一条用户发言失效。最近一次任务声明（agent 上报或用户消息里的 `Decision goal:` 行）是任务目标；完全没有声明时，适配层用"初始请求 + 最近一条发言"复合回退。证据 goal 合成"任务: X；当前步骤: Y"——小工具请求（导航/读门禁）跟步骤走，输出保留/交付锚任务。证据工具也直接接受 `goal` 入参（优先级最高）。agent 未上报前，决策反馈会提示它交出思考总结出的目标（每轮一次、每会话最多 5 次）。
 - **回执**：每次决策一条 JSON，落在 `<项目>\.claude\aixdecision\receipts\<会话>\`，含 outcome（`continue`/`advisory`/`deny`/`fail-open`）与模型判定；单次 token 用量在 `result.usage`。
 - **确定性跳过是设计如此**：候选单位是**文件**——只有命中分布在 ≥2 个文件的跨文件检索才触发导航决策；候选文件 <2 或输出低于 `minOutputChars` 时不会调用模型。工具明明显示命中却没有建议，通常是单文件检索，不是决策服务否决。
 - **fail-open**：读门禁永不堵死读取，适配器或模型失败一律回退正常执行（交付门禁除外——它 deny）。

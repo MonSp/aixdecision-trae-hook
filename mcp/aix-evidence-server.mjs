@@ -14,7 +14,8 @@ const str = { type: "string" };
 const optStr = { type: "string" };
 const goalStr = {
   type: "string",
-  description: "The current task goal as you understand it now (it evolves as the task clarifies). " +
+  description: "The current goal as you understand it now (it evolves as the task clarifies) — " +
+    "the task goal, or the current step intent when this call serves a specific step. " +
     "Always pass it when known; without it the hook falls back to recorded goal statements.",
 };
 
@@ -34,14 +35,19 @@ function fail(id, message) {
 const TOOLS = [
   {
     name: "aix_goal",
-    description: "Report the current task goal to aiXdecision. The goal emerges over turns: call " +
+    description: "Report the current goal to aiXdecision. The goal emerges over turns: call " +
       "this once when the task goal becomes clear, and again whenever it changes or refines. " +
-      "The most recent report (or explicit user goal line) drives all aiXdecision suggestions.",
+      "The most recent report (or explicit user goal line) drives all aiXdecision suggestions. " +
+      "scope=task (default) reports the task-level goal; scope=step reports the current step " +
+      "intent (e.g. 'find the implementation of X') — steps are tracked alongside the task goal " +
+      "and expire on the next user message.",
     goalTool: true,
     schema: {
       type: "object",
       properties: {
-        goal: { type: "string", description: "Current task goal, one or two sentences." },
+        goal: { type: "string", description: "Current goal, one or two sentences." },
+        scope: { type: "string", enum: ["task", "step"], default: "task",
+          description: "task = the overall task goal (default); step = the current step intent." },
       },
       required: ["goal"],
     },
