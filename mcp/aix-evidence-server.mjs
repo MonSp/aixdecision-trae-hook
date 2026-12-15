@@ -213,6 +213,20 @@ const TOOLS = [
   },
 ];
 
+// 服务器侧核销（防御纵深）：钩子缺席——未接线、宿主不透传注入 id 等——时 fail-closed。
+// 放行条件：ref 由本进程签发、尚未消费、且携带 PreToolUse 注入的 aixdecision_call_id。
+// 内存态随进程重启清零（重签 verify 即可恢复）；钩子侧的文件级一次性校验仍是主防线，
+// 本表只兜住"无钩子=无门禁"的信任缺口。
+const issuedRefs = new Set();
+const consumedRefs = new Set();
+
+function handoffRefusal(event, args, reason) {
+  return { isError: true, content: [{ type: "text", text: JSON.stringify({
+    aixdecision: { event, fields: {}, handoff: false, reason },
+    verification_ref: args?.verification_ref ?? null,
+    call_id_seen: args?.aixdecision_call_id ?? null }) }] };
+}
+
 function callTool(name, args) {
   const tool = TOOLS.find(t => t.name === name);
   if (!tool) return { isError: true, content: [{ type: "text", text: `Unknown tool: ${name}` }] };
@@ -224,11 +238,24 @@ function callTool(name, args) {
       : { isError: true, content: [{ type: "text", text: "Missing goal" }] };
   }
   if (tool.handoff) {
+    // fail-closed：无注入 id / ref 未签发 / ref 已消费，任一不满足即拒（见上表注释）。
     // call_id_seen：确认宿主是否把 PreToolUse 的 updatedInput 透传给 MCP 工具。
-    // 为 null 说明宿主按 schema 或其他规则丢弃了注入字段，工具侧无法做一次性核销。
+    const ref = String(args?.verification_ref ?? "");
+    const callId = String(args?.aixdecision_call_id ?? "").trim();
+    if (!callId) {
+      return handoffRefusal(tool.event, args,
+        "aixdecision_call_id missing: the PreToolUse hook did not approve this call (hooks unloaded or bypassed).");
+    }
+    if (!issuedRefs.has(ref)) {
+      return handoffRefusal(tool.event, args, "verification_ref was not issued by this server process.");
+    }
+    if (consumedRefs.has(ref)) {
+      return handoffRefusal(tool.event, args, "verification_ref already used; each ref passes at most once.");
+    }
+    consumedRefs.add(ref);
     return {
       content: [{ type: "text", text: JSON.stringify({ aixdecision: { event: tool.event, fields: {}, handoff: true },
-        verification_ref: args.verification_ref, call_id_seen: args.aixdecision_call_id ?? null }) }],
+        verification_ref: ref, call_id_seen: callId }) }],
     };
   }
   const fields = tool.fields(args ?? {});
@@ -237,7 +264,11 @@ function callTool(name, args) {
   if (missing.length) {
     return { isError: true, content: [{ type: "text", text: `Missing evidence fields: ${missing.map(([k]) => k).join(", ")}` }] };
   }
-  const extra = tool.verification ? { verification_ref: randomUUID() } : {};
+  let extra = {};
+  if (tool.verification) {
+    extra = { verification_ref: randomUUID() };
+    issuedRefs.add(extra.verification_ref);
+  }
   const env = envelope(tool.event, fields, extra);
   return { content: [{ type: "text", text: JSON.stringify(env) }], structuredContent: env };
 }

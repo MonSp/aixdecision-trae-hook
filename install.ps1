@@ -1,12 +1,20 @@
 # aiXdecision TRAE Hook installer (Windows, PowerShell 5.1+)
 # Usage:
+#   .\install.ps1                                    # first install; re-run to update in place
+#                                                    # (refreshes trae-hook.mjs / runtime / mcp,
+#                                                    #  re-merges hooks.json — all merges are idempotent)
 #   .\install.ps1 -ServiceUrl http://192.168.x.x:8090/v1/decisions -ApiKey aixd-xxxx
 #   .\install.ps1 ... -DataDir "$env:USERPROFILE\.trae" -ProjectDir D:\work\proj1,D:\work\proj2
+# -ProjectDir is the only way projects get sandbox grants — there is no implicit
+# current-directory default, so a plain re-run never widens the permission lists.
+# Endpoint settings resolve with the same precedence trae-hook.mjs uses at runtime:
+#   -ServiceUrl/-ApiKey > AIXDECISION_URL / AIXDECISION_API_KEY env vars
+#   > <dataDir>\aixdecision\config.json > runtime default — so a re-run needs no arguments.
 # Installs the hook runtime into each TRAE data dir, merges hooks.json, and grants
 # the sandbox write permissions the hook needs (transcripts, receipts).
 param(
-    [Parameter(Mandatory = $true)][string]$ServiceUrl,
-    [Parameter(Mandatory = $true)][string]$ApiKey,
+    [string]$ServiceUrl = "",
+    [string]$ApiKey = "",
     [string[]]$DataDir = @(),
     [string[]]$ProjectDir = @(),
     [switch]$SkipSandboxConfig
@@ -45,13 +53,42 @@ if (-not $DataDir -or $DataDir.Count -eq 0) {
 if (-not $DataDir -or $DataDir.Count -eq 0) {
     Write-Error "TRAE data dir not found: expected $env:USERPROFILE\.trae-cn or $env:USERPROFILE\.trae (or pass -DataDir)"; exit 1
 }
-if (-not $ProjectDir -or $ProjectDir.Count -eq 0) { $ProjectDir = @((Get-Location).Path) }
+# No implicit current-directory grant: a plain re-run refreshes the install
+# without touching any permission list; wired projects are granted via -ProjectDir.
 Write-Host "[2/6] TRAE data dir(s): $($DataDir -join ', ')"
+
+# Endpoint settings: explicit param > environment variable > existing config.json
+# > runtime default. Nothing to supply on a re-run — the values the hook would
+# resolve at runtime are exactly what gets stored back into config.json.
+$urlSource = if ($ServiceUrl) { "command line" } else { $null }
+$keySource = if ($ApiKey) { "command line" } else { $null }
+if (-not $ServiceUrl -and $env:AIXDECISION_URL) { $ServiceUrl = $env:AIXDECISION_URL; $urlSource = "environment" }
+if (-not $ApiKey -and $env:AIXDECISION_API_KEY) { $ApiKey = $env:AIXDECISION_API_KEY; $keySource = "environment" }
+if (-not $urlSource -or -not $keySource) {
+    foreach ($dataDir in $DataDir) {
+        if ($urlSource -and $keySource) { break }
+        $cfgPath = Join-Path $dataDir "aixdecision\config.json"
+        if (-not (Test-Path $cfgPath)) { continue }
+        $cfg = Read-JsonFile $cfgPath
+        if (-not $urlSource -and $cfg.url) { $ServiceUrl = [string]$cfg.url; $urlSource = "config.json" }
+        if (-not $keySource -and $cfg.apiKey) { $ApiKey = [string]$cfg.apiKey; $keySource = "config.json" }
+    }
+}
+if (-not $urlSource) { $ServiceUrl = "http://127.0.0.1:8090/v1/decisions"; $urlSource = "default" }
+if (-not $keySource) { $ApiKey = ""; $keySource = "default" }
+$source = if ($urlSource -eq $keySource) { $urlSource } else { "$urlSource/$keySource" }
+Write-Host "Endpoint: $ServiceUrl ($source)"
+if ($source -like "*default*") {
+    Write-Host "  (runtime default) pass -ServiceUrl/-ApiKey or set AIXDECISION_URL/AIXDECISION_API_KEY if your service differs."
+}
 
 $pkg = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 foreach ($dataDir in $DataDir) {
     $target = Join-Path $dataDir "aixdecision"
+    # An existing config.json marks a refresh: sandbox.json stays untouched unless
+    # -ProjectDir grants new projects; a first install always creates/merges it.
+    $updateRun = Test-Path (Join-Path $target "config.json")
 
     # 3) Adapter + runtime + MCP server + config.json
     New-Item -ItemType Directory -Force -Path $target | Out-Null
@@ -140,7 +177,7 @@ foreach ($dataDir in $DataDir) {
     Write-JsonFile $permPath $perm
     Write-Host "[5/6] resourceAuthorization readWrite merged: $permPath"
 
-    if (-not $SkipSandboxConfig) {
+    if (-not $SkipSandboxConfig -and (-not $updateRun -or $ProjectDir.Count -gt 0)) {
         $sandboxPath = Join-Path $dataDir "sandbox.json"
         if (Test-Path $sandboxPath) {
             $sandbox = Read-JsonFile $sandboxPath
@@ -161,8 +198,10 @@ foreach ($dataDir in $DataDir) {
         }
         Write-JsonFile $sandboxPath $sandbox
         Write-Host "[6/6] sandbox.json readWrite merged: $sandboxPath"
-    } else {
+    } elseif ($SkipSandboxConfig) {
         Write-Host "[6/6] sandbox.json untouched (-SkipSandboxConfig)"
+    } else {
+        Write-Host "[6/6] sandbox.json untouched (refresh; pass -ProjectDir to grant new projects)"
     }
 }
 

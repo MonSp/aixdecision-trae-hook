@@ -61,6 +61,12 @@ function responseText(toolResponse) {
       : block?.type === "text" ? String(block.text ?? "") : "")).join("\n");
   }
   if (toolResponse && typeof toolResponse === "object") {
+    // 宿主可能把工具结果包成 MCP content 块：不解包直接 JSON.stringify 会让
+    // 行解析拿到转义的 "path1\npath2" 单行，files_with_matches 恒 0 候选。
+    if (Array.isArray(toolResponse.content)) {
+      return toolResponse.content.map(block => (typeof block === "string" ? block
+        : block?.type === "text" ? String(block.text ?? "") : "")).join("\n");
+    }
     for (const key of ["content", "stdout", "output", "text"]) {
       if (typeof toolResponse[key] === "string") return toolResponse[key];
     }
@@ -78,7 +84,12 @@ const sameFile = (a, b) => {
 };
 const pathLike = value => /[\\/]/.test(value) || /^[^\s:]+\.[A-Za-z0-9_]+$/.test(value);
 // files_with_matches 输出是裸路径，可能带 Windows 盘符（D:\...），冒号不能当分隔符。
+// 空格行、行号开头（216-// 注释）与"路径-行号-内容"（path-3-import…）都是 -A 上下文行，
+// 曾被当候选污染状态（barePath 过宽）。
 const barePath = value => value.length < 260 &&
+  !/\s/.test(value) &&
+  !/^\d+[-:]/.test(value) &&
+  !/^[^\s]*\.[A-Za-z0-9_]+-\d+-/.test(value) &&
   /^(?:[A-Za-z]:[\\/])?[^:*?"<>|]+$/.test(value) && pathLike(value);
 
 // tool-names.log 的 tool_response 采样（AIXDECISION_RESP_LOG 开启），截断防爆日志。
@@ -530,6 +541,9 @@ async function main() {
   input.projectDir = project;
 
   const rawTool = String(input.tool_name ?? "");
+  // 延迟派发（DeferExecuteTool 等）下 rawTool 是派发器名，真名在 tool_input 里；
+  // goal 捕获用重构后的名字，与 resolveBinding 同源。
+  const resolvedTool = incomingToolName(input);
   const match = resolveBinding(input, bindings);
   // 诊断：记录 TRAE 实际传入的工具名（含 llm_tool_name 别名），便于发现命名差异。
   // AIXDECISION_RESP_LOG 开启时附带截断的 tool_response 采样（resp 字段），排查候选
@@ -538,6 +552,13 @@ async function main() {
     JSON.stringify({ at: new Date().toISOString(), hook: event, call: input.tool_use_id ?? null,
       tool: rawTool, llm: input.llm_tool_name ?? null, matched: match?.binding.tool ?? null,
       inputKeys: Object.keys(input.tool_input ?? {}).slice(0, 12),
+      // 响应形状（顶层键/类型）常驻记录：候选解析为 0 时靠它定位宿主的 tool_response 形态。
+      ...(input.tool_response == null ? {}
+        : Array.isArray(input.tool_response)
+          ? { respShape: "array", respLen: input.tool_response.length, elemType: typeof input.tool_response[0] }
+          : typeof input.tool_response === "object"
+            ? { respShape: "object", respKeys: Object.keys(input.tool_response).slice(0, 12) }
+            : { respShape: typeof input.tool_response }),
       ...(process.env.AIXDECISION_RESP_LOG ? { resp: respSample(input.tool_response) } : {}) }) + "\n")
     .catch(() => {});
   if (match) input.tool_name = match.bound ? match.binding.tool : match.binding.verificationTool;
@@ -556,7 +577,9 @@ async function main() {
   // agent 目标反馈：aix_goal 不是决策事件，只把 agent 在执行中上报的目标写进会话状态
   // （MCP 进程拿不到 session_id，hook 侧知道）。scope=task（默认）是任务目标；scope=step
   // 是单步意图，单独记录、不覆盖任务目标，随下一条用户发言失效。
-  if (/(^|__)aix_?goal$/i.test(rawTool)) {
+  // 分隔符放宽到任意下划线/斜杠：宿主直名 mcp__s__aix_goal、绑定表风格 mcp_s_aix_goal
+  // 都命中；延迟派发（DeferExecuteTool）下必须用 resolvedTool，rawTool 必漏。
+  if (/(^|[_/])aix_?goal$/i.test(resolvedTool)) {
     const goal = String(input.tool_input?.goal ?? input.tool_input?.args?.goal
       ?? input.tool_input?.params?.goal ?? "").trim();
     const scope = String(input.tool_input?.scope ?? input.tool_input?.args?.scope

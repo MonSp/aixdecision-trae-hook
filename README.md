@@ -30,7 +30,7 @@ cd aixdecision-trae-hook
 .\install.ps1 -ServiceUrl http://<decision-host>:8090/v1/decisions -ApiKey <key>
 ```
 
-The installer copies `trae-hook.mjs`, `runtime/` and `mcp/` into each TRAE data dir (`~\.trae-cn\aixdecision`, `~\.trae\aixdecision` — both when both editions are present; override with `-DataDir`), merges the hook entries into `hooks.json` (hook commands use node's absolute path and the `&` call operator, which the sandbox requires), grants sandbox write permissions for the install dir and `-ProjectDir` paths (default: current directory), and writes `config.json` (never published — see `.gitignore`). JSON is written without a BOM — PowerShell 5.1's `Set-Content -Encoding UTF8` would break TRAE's and Node's JSON parsing. Pass `-SkipSandboxConfig` to leave `sandbox.json` untouched.
+The installer copies `trae-hook.mjs`, `runtime/` and `mcp/` into each TRAE data dir (`~\.trae-cn\aixdecision`, `~\.trae\aixdecision` — both when both editions are present; override with `-DataDir`), merges the hook entries into `hooks.json` (hook commands use node's absolute path and the `&` call operator, which the sandbox requires), grants sandbox write permissions for the install dir and explicit `-ProjectDir` paths (each wired project is granted as passed — there is no implicit current-directory default), and writes `config.json` (never published — see `.gitignore`). Re-running the installer updates the install in place: endpoint settings resolve `-ServiceUrl`/`-ApiKey` → `AIXDECISION_URL`/`AIXDECISION_API_KEY` → existing `config.json` → runtime default, so a refresh needs no arguments (and on a refresh `sandbox.json` is left untouched unless `-ProjectDir` is passed). JSON is written without a BOM — PowerShell 5.1's `Set-Content -Encoding UTF8` would break TRAE's and Node's JSON parsing. Pass `-SkipSandboxConfig` to leave `sandbox.json` untouched.
 
 Then register the evidence MCP server in TRAE (Settings → MCP), using the path printed by the installer:
 
@@ -51,7 +51,7 @@ Decision policy is **per project**: nothing triggers until the project binds too
 | Next tool selection | `dispatch.select_read_tool` | MCP `aix_tool_choice` | advisory |
 | Verified handoff | `delivery.before_handoff` | MCP `aix_verify_handoff` → `aix_handoff` | **hard gate** |
 
-Only the delivery gate blocks execution, and each `verification_ref` passes at most once.
+Only the delivery gate blocks execution, and each `verification_ref` passes at most once. Every `acceptance` entry must equal a `receipts[].check` name verbatim — the completion gate matches them pairwise and denies otherwise.
 
 ## How it works
 
@@ -115,7 +115,7 @@ cd aixdecision-trae-hook
 .\install.ps1 -ServiceUrl http://<决策服务主机>:8090/v1/decisions -ApiKey <key>
 ```
 
-安装脚本把 `trae-hook.mjs`、`runtime/`、`mcp/` 复制到每个 TRAE 数据目录（`~\.trae-cn\aixdecision`、`~\.trae\aixdecision`——两个版本并存时装两处，`-DataDir` 可显式指定），合并 `hooks.json` 钩子条目（钩子命令用 node 绝对路径 + `&` 调用运算符，沙箱必需），放行安装目录与 `-ProjectDir` 路径（默认当前目录）的沙箱写权限，并写入 `config.json`（本地配置，不入库，见 `.gitignore`）。JSON 一律无 BOM 写入——PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会破坏 TRAE 与 Node 的 JSON 解析。`-SkipSandboxConfig` 可跳过 `sandbox.json`。
+安装脚本把 `trae-hook.mjs`、`runtime/`、`mcp/` 复制到每个 TRAE 数据目录（`~\.trae-cn\aixdecision`、`~\.trae\aixdecision`——两个版本并存时装两处，`-DataDir` 可显式指定），合并 `hooks.json` 钩子条目（钩子命令用 node 绝对路径 + `&` 调用运算符，沙箱必需），放行安装目录与显式传入的 `-ProjectDir` 路径的沙箱写权限（逐项目传入，不再默认并入当前目录），并写入 `config.json`（本地配置，不入库，见 `.gitignore`）。再次运行安装脚本即原地更新：端点按 `-ServiceUrl`/`-ApiKey` → `AIXDECISION_URL`/`AIXDECISION_API_KEY` → 已有 `config.json` → 运行时默认值取值，重跑无需参数（更新运行不传 `-ProjectDir` 时 `sandbox.json` 保持不动）。JSON 一律无 BOM 写入——PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会破坏 TRAE 与 Node 的 JSON 解析。`-SkipSandboxConfig` 可跳过 `sandbox.json`。
 
 然后在 TRAE（设置 → MCP）注册证据服务器，路径用安装脚本打印的那行：
 
@@ -136,7 +136,7 @@ cd aixdecision-trae-hook
 | 下一步工具选择 | `dispatch.select_read_tool` | MCP `aix_tool_choice` | 建议 |
 | 完成交付 | `delivery.before_handoff` | MCP `aix_verify_handoff` → `aix_handoff` | **硬门禁** |
 
-只有交付门禁硬拦截，且同一 `verification_ref` 最多放行一次。
+只有交付门禁硬拦截，且同一 `verification_ref` 最多放行一次。`aix_verify_handoff` 的每条 `acceptance` 必须与 `receipts[].check` 名称逐字相等——完成门禁按配对判定，不相等即 deny。
 
 ## 运行机制
 
